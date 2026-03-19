@@ -1,0 +1,2020 @@
+<!DOCTYPE html>
+<!--
+  Architecture Graph — Single-file frontend
+  Served by Flask from /static/index.html
+
+  DATABRICKS MIGRATION
+  Data layer: replace sqlite3.connect() with databricks.sql.connect()
+  Auth: requests will carry an Entra ID Bearer token — validate with
+        Azure AD JWKS endpoint before passing to Unity Catalog
+  Hosting: deploy index.html as a Databricks App (apps/your-app-name)
+  Permissions: map owner_team field to Unity Catalog row filters
+               bound to current_user() Entra group membership
+-->
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Architecture Graph</title>
+<link rel="stylesheet" href="/static/custom.css" />
+</head>
+<body>
+
+<!-- ===================== HEADER ===================== -->
+<header>
+  <h1>Architecture Graph</h1>
+  <button class="btn btn-primary" onclick="openNewNodeForm()">+ Component</button>
+  <button class="btn btn-primary" onclick="openNewEdgeForm()">+ Flow</button>
+</header>
+
+<!-- Error/info banner -->
+<div id="banner">
+  <span id="banner-msg"></span>
+  <button onclick="hideBanner()" aria-label="dismiss">&#x2715;</button>
+</div>
+
+<!-- ===================== BODY ===================== -->
+<div class="body-row">
+
+  <!-- LEFT SIDEBAR -->
+  <nav id="sidebar">
+    <div id="sidebar-search">
+      <input id="search-input" type="text" placeholder="Search components…" oninput="filterComponents()" />
+    </div>
+    <div id="node-list"></div>
+  </nav>
+
+  <!-- CENTRE PANEL -->
+  <main id="centre">
+    <div id="diagram-controls">
+      <label for="view-select">View</label>
+      <select id="view-select" onchange="onViewChange()"></select>
+      <label for="center-select">Centre on</label>
+      <select id="center-select" onchange="onCentreChange()">
+        <option value="">— Select a component —</option>
+      </select>
+      <label>Depth</label>
+      <div class="depth-toggle">
+        <button class="depth-btn active" id="depth-1" onclick="setDepth(1)">1 hop</button>
+        <button class="depth-btn"        id="depth-2" onclick="setDepth(2)">2 hops</button>
+        <button class="depth-btn"        id="depth-3" onclick="setDepth(3)">3 hops</button>
+      </div>
+      <button class="btn btn-sm" id="index-layer-btn" onclick="toggleIndexLayer()" title="Show/hide reference index labels (letters on components, numbers on flows)">Index: Off</button>
+      <button class="btn btn-sm" id="refresh-btn" onclick="refreshDiagram()" title="Reload components, flows, and saved layout from server, then redraw diagram">&#8635; Reload Data</button>
+      <button class="btn btn-sm" id="diagram-mode-btn" onclick="toggleDiagramMode()" title="Switch to Layout mode (drag components)">Switch to Layout mode</button>
+      <button class="btn btn-sm" id="reattach-flows-btn" style="display:none" onclick="reattachFlows()" title="After moving components, click to recompute edge attachment points">&#8644; Reattach Flows</button>
+      <button class="btn btn-sm" id="save-layout-btn" style="display:none" onclick="saveLayout()" title="Capture current component positions (including any you have dragged) and persist them">&#128190; Save Layout</button>
+      <button class="btn btn-sm" id="reset-layout-btn" style="display:none" onclick="resetLayout()" title="Clear saved positions and recompute circular layout">&#8634; Reset Layout</button>
+    </div>
+
+    <div id="diagram-wrap">
+      <div id="spinner"><div class="spinner-ring"></div></div>
+
+      <!-- draw.io embed iframe -->
+      <iframe
+        id="diagram-iframe"
+        src="https://embed.diagrams.net/?embed=1&spin=1&proto=json&chrome=0&tooltips=1&dark=0"
+        title="Architecture Diagram">
+      </iframe>
+
+      <div id="diagram-hitlayer" aria-hidden="true"></div>
+
+      <!-- Fallback if draw.io is unavailable -->
+      <div id="diagram-fallback">
+        <h3 style="margin-bottom:12px">Diagram (text fallback — draw.io unavailable)</h3>
+        <div id="fallback-content"></div>
+      </div>
+    </div>
+  </main>
+
+  <!-- RIGHT DETAIL PANEL -->
+  <aside id="detail">
+    <div id="detail-header">
+      <h2 id="detail-title">Select a component</h2>
+      <button class="btn btn-sm" id="detail-edit-btn" style="display:none" onclick="switchToEditMode()">Edit</button>
+    </div>
+    <div id="detail-body">
+      <div class="empty-state">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+          <circle cx="12" cy="12" r="10"/><path d="M12 8v4m0 4h.01"/>
+        </svg>
+        Click a node in the diagram or sidebar to see details.
+      </div>
+    </div>
+  </aside>
+</div>
+
+<!-- Confirm delete overlay -->
+<div id="confirm-overlay">
+  <div class="confirm-box">
+    <h3 id="confirm-title">Confirm delete</h3>
+    <p id="confirm-msg">Are you sure?</p>
+    <div class="confirm-actions">
+      <button class="btn" onclick="hideConfirm()">Cancel</button>
+      <button class="btn btn-danger" onclick="confirmDeleteAction()">Delete</button>
+    </div>
+  </div>
+</div>
+
+<!-- ===================== JAVASCRIPT ===================== -->
+<script src="/static/views.js"></script>
+<script src="/static/form-constants.js"></script>
+<script src="/static/form-utils.js"></script>
+<script>
+/* -------------------------------------------------------
+   State
+------------------------------------------------------- */
+const API = '';          // empty = same origin; e.g. 'http://localhost:5000' for CORS dev
+const DRAWIO_SRC_BROWSE = 'https://embed.diagrams.net/?embed=1&spin=1&proto=json&chrome=0&tooltips=1&dark=0';
+const DRAWIO_SRC_LAYOUT = 'https://embed.diagrams.net/?embed=1&spin=1&proto=json&toolbar=0&format=0&tooltips=1&noSaveBtn=1&noExitBtn=1&target=self&dark=0';
+let allComponents = [];       // [{node_id, name, node_type, …}]
+let allFlows = [];       // [{edge_id, source_id, target_id, …}]
+let allInterfaces = [];  // [{interface_id, component_id, name, …}]
+let graphData = null;    // last fetched graph payload
+let currentView  = 'topology';
+let currentCenter = '';
+let currentDepth  = 1;
+let activeNodeId  = null;
+let showIndexLayer = false;
+let diagramReady  = false;
+let pendingXml    = null;
+let iframeOk      = true;  // false if draw.io fails to load
+let diagramMode   = 'browse'; // browse = click-to-details, layout = drag/edit
+let confirmCb     = null;  // callback for confirm dialog
+let _saveLayoutPending    = false;  // true while waiting for exportComplete (user Save Layout)
+let _reattachExportPending = false; // true while waiting for exportComplete (auto reattach)
+let _reattaching          = false;  // true while we are pushing reattach XML; suppresses save events
+let _reattachTimer        = null;   // debounce handle — fires 400 ms after last save event
+let _forceReattach        = false;  // true when the user explicitly requests route recomputation
+const DRAWIO_TRACE = false;
+let drawioViewport = null;
+
+/* -------------------------------------------------------
+   Position persistence (server-authoritative)
+   Layout is shared across users via /api/layout and cached in memory
+   on the client to avoid browser-local divergence.
+------------------------------------------------------- */
+let savedLayoutState = { nodes: {}, edges: {} };
+
+function normalizeLayoutState(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { nodes: {}, edges: {} };
+  }
+
+  if (raw.nodes || raw.edges) {
+    return {
+      nodes: (raw.nodes && typeof raw.nodes === 'object' && !Array.isArray(raw.nodes)) ? { ...raw.nodes } : {},
+      edges: (raw.edges && typeof raw.edges === 'object' && !Array.isArray(raw.edges)) ? { ...raw.edges } : {},
+    };
+  }
+
+  // Backward compatibility for older payloads that only stored node positions.
+  const nodes = {};
+  for (const [id, pos] of Object.entries(raw)) {
+    if (pos && typeof pos === 'object' && !Array.isArray(pos)) {
+      const x = Number(pos.x);
+      const y = Number(pos.y);
+      if (!Number.isNaN(x) && !Number.isNaN(y)) {
+        nodes[id] = { x, y };
+      }
+    }
+  }
+
+  return { nodes, edges: {} };
+}
+
+function loadSavedLayoutState() {
+  return savedLayoutState;
+}
+
+function saveLayoutState(layoutState) {
+  savedLayoutState = normalizeLayoutState(layoutState);
+}
+
+function loadSavedPositions() {
+  return loadSavedLayoutState().nodes;
+}
+
+function loadSavedEdgeRoutes() {
+  return loadSavedLayoutState().edges;
+}
+
+function saveNodePositions(posMap) {
+  const current = loadSavedLayoutState();
+  saveLayoutState({ nodes: posMap, edges: current.edges });
+}
+
+/* -------------------------------------------------------
+   Banner
+------------------------------------------------------- */
+function showBanner(msg, type = 'error') {
+  const el = document.getElementById('banner');
+  document.getElementById('banner-msg').textContent = msg;
+  el.className = 'show ' + type;
+}
+function hideBanner() {
+  document.getElementById('banner').className = '';
+}
+
+/* -------------------------------------------------------
+   Spinner
+------------------------------------------------------- */
+function showSpinner() { document.getElementById('spinner').classList.add('show'); }
+function hideSpinner() { document.getElementById('spinner').classList.remove('show'); }
+
+/* -------------------------------------------------------
+   API helpers
+------------------------------------------------------- */
+async function apiFetch(path, opts = {}) {
+  const res = await fetch(API + path, {
+    headers: { 'Content-Type': 'application/json' },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+/* -------------------------------------------------------
+   Bootstrap
+------------------------------------------------------- */
+// Register the draw.io message listener once at parse time — never re-register inside handlers
+window.addEventListener('message', handleDrawioMessage);
+
+window.addEventListener('load', async () => {
+  // Populate view <select> from the VIEWS registry (single source of truth)
+  const sel = document.getElementById('view-select');
+  Object.entries(VIEWS).forEach(([value, vdef]) => {
+    const opt = document.createElement('option');
+    opt.value = value;
+    opt.textContent = vdef.label;
+    if (value === currentView) opt.selected = true;
+    sel.appendChild(opt);
+  });
+
+  // Check if iframe loads at all (graceful degradation)
+  const iframe = document.getElementById('diagram-iframe');
+  iframe.addEventListener('error', () => showFallback());
+  armIframeFallbackTimer();
+  updateDiagramModeButton();
+
+  await loadAll();
+});
+
+window.addEventListener('resize', () => {
+  renderHitLayer();
+});
+
+async function loadAll() {
+  try {
+    [allComponents, allFlows, allInterfaces] = await Promise.all([
+      apiFetch('/api/components'),
+      apiFetch('/api/flows'),
+      apiFetch('/api/interfaces'),
+    ]);
+    renderNodeList();
+    populateCentreDropdown();
+    if (currentCenter) {
+      await refreshDiagram();
+    } else {
+      showEmptyDiagram();
+    }
+  } catch (e) {
+    showBanner('Failed to load data: ' + e.message);
+  }
+}
+
+function showEmptyDiagram() {
+  graphData = { components: [], flows: [], interfaces: [] };
+  const xml = '<mxGraphModel><root><mxCell id="0"/><mxCell id="1" parent="0"/></root></mxGraphModel>';
+  sendXmlToDrawio(xml);
+  renderHitLayer();
+}
+
+function getLayoutKey() {
+  if (!currentCenter) return 'layout:full-graph';
+  return `layout:center:${encodeURIComponent(currentCenter)}:depth:${currentDepth}`;
+}
+
+async function loadLayoutFromApi() {
+  const key = getLayoutKey();
+  try {
+    const data = await apiFetch(`/api/layout?key=${encodeURIComponent(key)}`);
+    saveLayoutState(data.positions || {});
+  } catch {
+    saveLayoutState({});
+  }
+}
+
+async function saveLayoutToApi(layoutState) {
+  const key = getLayoutKey();
+  try {
+    await apiFetch('/api/layout', {
+      method: 'POST',
+      body: JSON.stringify({ key, positions: normalizeLayoutState(layoutState) }),
+    });
+    saveLayoutState(layoutState);
+    console.log('[reattach] save to backend: 200 OK');
+    return true;
+  } catch (e) {
+    console.log('[reattach] save to backend failed:', e.message);
+    return false;
+  }
+}
+
+async function resetLayoutInApi() {
+  const key = getLayoutKey();
+  await apiFetch(`/api/layout?key=${encodeURIComponent(key)}`, {
+    method: 'DELETE',
+  });
+  saveLayoutState({});
+}
+
+/* -------------------------------------------------------
+   Node list (sidebar)
+------------------------------------------------------- */
+function isComponentOnDiagram(nodeId) {
+  return graphData && Array.isArray(graphData.components) &&
+    graphData.components.some(n => n.node_id === nodeId);
+}
+
+function renderNodeList(filter = '') {
+  const container = document.getElementById('node-list');
+  const lf = filter.toLowerCase();
+  const filtered = filter
+    ? allComponents.filter(n => n.name.toLowerCase().includes(lf) ||
+                           (n.team || '').toLowerCase().includes(lf) ||
+                           n.node_type.toLowerCase().includes(lf))
+    : allComponents;
+
+  if (!filtered.length) {
+    container.innerHTML = '<div class="empty-state">No components found.</div>';
+    return;
+  }
+
+  container.innerHTML = filtered.map(n => {
+    const onDiagram = isComponentOnDiagram(n.node_id);
+    return `
+    <div class="node-item ${n.node_id === activeNodeId ? 'active' : ''}"
+         onclick="selectNode('${n.node_id}')">
+      <div class="node-item-name">${esc(n.name)}</div>
+      <div class="node-item-meta">
+        <span class="badge ${n.node_type}">${esc(n.node_type)}</span>
+        ${n.team ? `<span>${esc(n.team)}</span>` : ''}
+        ${!onDiagram ? `<button class="btn btn-sm" style="margin-left:auto;padding:1px 6px;font-size:11px;"
+            onclick="event.stopPropagation(); addComponentToDiagram('${n.node_id}')"
+            title="Add this component to the current diagram">+ Add</button>` : ''}
+      </div>
+    </div>`;
+  }).join('');
+}
+
+function addComponentToDiagram(nodeId) {
+  if (!graphData) graphData = { components: [], flows: [], interfaces: [] };
+  if (isComponentOnDiagram(nodeId)) return;
+
+  const comp = allComponents.find(n => n.node_id === nodeId);
+  if (!comp) return;
+
+  graphData.components.push(comp);
+
+  // Find all flows in the database that connect this component to any
+  // component already on the diagram, and add them if not already present.
+  const diagramIds = new Set(graphData.components.map(n => n.node_id));
+  const existingEdgeIds = new Set((graphData.flows || []).map(e => e.edge_id));
+  const newFlows = (allFlows || []).filter(e =>
+    !existingEdgeIds.has(e.edge_id) &&
+    (e.source_id === nodeId || e.target_id === nodeId) &&
+    diagramIds.has(e.source_id) && diagramIds.has(e.target_id)
+  );
+  graphData.flows = (graphData.flows || []).concat(newFlows);
+
+  sendXmlToDrawio(buildDiagramXml(graphData.components, graphData.flows, graphData.center));
+  renderHitLayer();
+  renderNodeList(document.getElementById('search-input').value);
+}
+
+function filterComponents() {
+  renderNodeList(document.getElementById('search-input').value);
+}
+
+function populateCentreDropdown() {
+  const sel = document.getElementById('center-select');
+  const cur = sel.value;
+  sel.innerHTML = '<option value="">— Select a component —</option>' +
+    allComponents.map(n => `<option value="${n.node_id}" ${n.node_id === cur ? 'selected' : ''}>${esc(n.name)}</option>`).join('');
+}
+
+/* -------------------------------------------------------
+   Diagram controls
+------------------------------------------------------- */
+function onViewChange() {
+  currentView = document.getElementById('view-select').value;
+  refreshDiagram();
+}
+function onCentreChange() {
+  currentCenter = document.getElementById('center-select').value;
+  currentDepth  = 1;
+  document.getElementById('depth-1').classList.add('active');
+  document.getElementById('depth-2').classList.remove('active');
+  document.getElementById('depth-3').classList.remove('active');
+  refreshDiagram();
+}
+function setDepth(d) {
+  currentDepth = d;
+  document.getElementById('depth-1').classList.toggle('active', d === 1);
+  document.getElementById('depth-2').classList.toggle('active', d === 2);
+  document.getElementById('depth-3').classList.toggle('active', d === 3);
+  refreshDiagram();
+}
+function toggleIndexLayer() {
+  showIndexLayer = !showIndexLayer;
+  const btn = document.getElementById('index-layer-btn');
+  btn.textContent = showIndexLayer ? 'Index: On' : 'Index: Off';
+  btn.classList.toggle('active', showIndexLayer);
+  if (graphData) {
+    sendXmlToDrawio(buildDiagramXml(graphData.components, graphData.flows, graphData.center));
+    renderHitLayer();
+  }
+}
+
+async function refreshDiagram() {
+  if (!currentCenter) {
+    showEmptyDiagram();
+    renderNodeList(document.getElementById('search-input').value);
+    return;
+  }
+  showSpinner();
+  try {
+    await loadLayoutFromApi();
+    let url = `/api/graph?center=${currentCenter}&depth=${currentDepth}`;
+    const fetched = await apiFetch(url);
+
+    // Merge: keep any manually-added components/flows that aren't in the
+    // new API result, then deduplicate by id.
+    const prev = graphData || { components: [], flows: [] };
+    const nodeIds = new Set(fetched.components.map(n => n.node_id));
+    const edgeIds = new Set(fetched.flows.map(e => e.edge_id));
+
+    const mergedComponents = [
+      ...fetched.components,
+      ...(prev.components || []).filter(n => !nodeIds.has(n.node_id)),
+    ];
+    const mergedFlows = [
+      ...fetched.flows,
+      ...(prev.flows || []).filter(e => !edgeIds.has(e.edge_id)),
+    ];
+
+    graphData = {
+      components: mergedComponents,
+      flows: mergedFlows,
+      interfaces: fetched.interfaces || [],
+      center: fetched.center,
+    };
+
+    const xml = buildDiagramXml(graphData.components, graphData.flows, graphData.center);
+    sendXmlToDrawio(xml);
+    renderHitLayer();
+    renderNodeList(document.getElementById('search-input').value);
+  } catch (e) {
+    hideSpinner();
+    showBanner('Graph load failed: ' + e.message);
+  }
+}
+
+function getDrawioSrc(mode) {
+  return mode === 'layout' ? DRAWIO_SRC_LAYOUT : DRAWIO_SRC_BROWSE;
+}
+
+function armIframeFallbackTimer() {
+  const iframe = document.getElementById('diagram-iframe');
+  clearTimeout(iframe._fallbackTimer);
+  iframe._fallbackTimer = setTimeout(() => {
+    if (!diagramReady) showFallback();
+  }, 12000);
+}
+
+function updateDiagramModeButton() {
+  const btn = document.getElementById('diagram-mode-btn');
+  const reattachBtn = document.getElementById('reattach-flows-btn');
+  const saveLayoutBtn = document.getElementById('save-layout-btn');
+  const resetLayoutBtn = document.getElementById('reset-layout-btn');
+  if (!btn) return;
+
+  if (reattachBtn) {
+    reattachBtn.style.display = diagramMode === 'layout' ? 'inline-block' : 'none';
+  }
+  if (saveLayoutBtn) {
+    saveLayoutBtn.style.display = diagramMode === 'layout' ? 'inline-block' : 'none';
+  }
+  if (resetLayoutBtn) {
+    resetLayoutBtn.style.display = diagramMode === 'layout' ? 'inline-block' : 'none';
+  }
+
+  if (diagramMode === 'layout') {
+    btn.textContent = 'Switch to Browse mode';
+    btn.title = 'Switch to Browse mode (read-only clicks open details)';
+  } else {
+    btn.textContent = 'Switch to Layout mode';
+    btn.title = 'Switch to Layout mode (drag components)';
+  }
+}
+
+function setDiagramMode(mode) {
+  if (mode !== 'browse' && mode !== 'layout') return;
+  if (diagramMode === mode) return;
+
+  diagramMode = mode;
+  updateDiagramModeButton();
+
+  const iframe = document.getElementById('diagram-iframe');
+  const fallback = document.getElementById('diagram-fallback');
+
+  // Keep current graph on mode switch by reloading draw.io and replaying XML on init.
+  diagramReady = false;
+  iframeOk = true;
+  iframe.style.display = 'block';
+  fallback.style.display = 'none';
+
+  if (graphData) {
+    pendingXml = buildDiagramXml(graphData.components, graphData.flows, graphData.center);
+  }
+
+  armIframeFallbackTimer();
+  iframe.src = getDrawioSrc(diagramMode);
+
+  const msg = (diagramMode === 'layout')
+    ? 'Layout mode enabled. You can drag components; switch back to Browse mode for click-to-details.'
+    : 'Browse mode enabled. Click components and flows to open details.';
+  showBanner(msg, 'success');
+  setTimeout(hideBanner, 3000);
+}
+
+function toggleDiagramMode() {
+  setDiagramMode(diagramMode === 'browse' ? 'layout' : 'browse');
+}
+
+function renderHitLayer() {
+  // No-op: clicks are handled by draw.io's native openLink mechanism.
+  // In chrome=0 (view-only) mode, draw.io dispatches {event:'openLink'}
+  // postMessages when cells with link= attributes are clicked, which
+  // handleDrawioMessage routes to selectNode / showEdgeDetail.
+}
+
+function clearDrawioModifiedState(message = 'Layout saved.') {
+  const iframe = document.getElementById('diagram-iframe');
+  if (!iframe?.contentWindow || !diagramReady || !iframeOk) return;
+  iframe.contentWindow.postMessage(JSON.stringify({
+    action: 'status',
+    modified: false,
+    message,
+  }), '*');
+}
+
+/* -------------------------------------------------------
+   draw.io postMessage protocol
+------------------------------------------------------- */
+function traceDrawio(tag, payload = null) {
+  if (!DRAWIO_TRACE) return;
+  let details = '';
+  if (payload !== null && payload !== undefined) {
+    try {
+      details = typeof payload === 'string' ? payload : JSON.stringify(payload);
+    } catch {
+      details = String(payload);
+    }
+    if (details.length > 800) details = details.slice(0, 800) + '...';
+  }
+  const line = `${new Date().toISOString().slice(11, 23)} ${tag}${details ? ' ' + details : ''}`;
+  console.log('[drawio-trace]', line);
+}
+
+function parseDiagramEntityId(rawId) {
+  const id = String(rawId || '');
+  if (id.startsWith('u_n_')) return { kind: 'node', id: id.slice(4) };
+  if (id.startsWith('u_e_')) return { kind: 'edge', id: id.slice(4) };
+  if (id.startsWith('n_')) return { kind: 'node', id: id.slice(2) };
+  if (id.startsWith('e_')) return { kind: 'edge', id: id.slice(2) };
+  return null;
+}
+
+function resolveDiagramEntity(payload, fallbackIds = null) {
+  if (!payload) return null;
+
+  if (typeof payload === 'string') {
+    return parseDiagramEntityId(payload);
+  }
+
+  if (Array.isArray(payload)) {
+    if (payload.length !== 1) return null;
+    const first = payload[0];
+    if (typeof first === 'string') return parseDiagramEntityId(first);
+    return resolveDiagramEntity(first, fallbackIds);
+  }
+
+  if (payload.node_id) return { kind: 'node', id: String(payload.node_id) };
+  if (payload.edge_id) return { kind: 'edge', id: String(payload.edge_id) };
+
+  const attr = payload.attributes || payload.attrs || null;
+  if (attr?.node_id) return { kind: 'node', id: String(attr.node_id) };
+  if (attr?.edge_id) return { kind: 'edge', id: String(attr.edge_id) };
+
+  const cells = payload.cells || null;
+  if (Array.isArray(cells) && cells.length === 1) {
+    const c = cells[0] || {};
+    const cAttr = c.attributes || c.attrs || null;
+    if (cAttr?.node_id) return { kind: 'node', id: String(cAttr.node_id) };
+    if (cAttr?.edge_id) return { kind: 'edge', id: String(cAttr.edge_id) };
+    const viaCell = parseDiagramEntityId(c.id || c.cellId);
+    if (viaCell) return viaCell;
+  }
+
+  const direct = parseDiagramEntityId(payload.id || payload.cellId || payload.cell?.id);
+  if (direct) return direct;
+
+  const ids = (Array.isArray(payload.ids) ? payload.ids : null)
+    || (Array.isArray(fallbackIds) ? fallbackIds : null);
+  if (ids && ids.length === 1) {
+    const first = ids[0];
+    if (typeof first === 'string') return parseDiagramEntityId(first);
+    if (first && typeof first === 'object') {
+      return parseDiagramEntityId(first.id || first.cellId);
+    }
+  }
+
+  return null;
+}
+
+function handleDrawioMessage(ev) {
+  let msg;
+  if (typeof ev.data === 'string') {
+    try { msg = JSON.parse(ev.data); } catch { return; }
+  } else if (ev.data && typeof ev.data === 'object') {
+    msg = ev.data;
+  } else {
+    return;
+  }
+
+  traceDrawio(`event:${msg.event}`, { data: msg.data, ids: msg.ids });
+  if (DRAWIO_TRACE) {
+    console.log('[drawio]', msg.event, JSON.stringify(msg).slice(0, 200));
+  }
+
+  if (msg.event === 'init') {
+    clearTimeout(document.getElementById('diagram-iframe')._fallbackTimer);
+    diagramReady = true;
+    if (pendingXml) {
+      sendXmlToDrawio(pendingXml);
+      pendingXml = null;
+    }
+  } else if (msg.event === 'load') {
+    hideSpinner();
+    drawioViewport = {
+      bounds: msg.bounds || null,
+      translate: msg.translate || { x: 0, y: 0 },
+      scale: msg.scale || 1,
+    };
+    renderHitLayer();
+  } else if (msg.event === 'openLink') {
+    const rawHref = String(msg.href || '');
+    let href = rawHref;
+    // draw.io may send an absolute URL (eg http://host/#component:id),
+    // so normalize to the hash fragment for routing.
+    try {
+      const parsed = new URL(rawHref, window.location.href);
+      if (parsed.hash) href = parsed.hash;
+    } catch {
+      const hashIdx = rawHref.indexOf('#');
+      if (hashIdx >= 0) href = rawHref.slice(hashIdx);
+    }
+
+    traceDrawio('openLink', { href: rawHref, route: href, target: msg.target || null });
+    if (href.startsWith('#component:')) {
+      const nodeId = href.slice('#component:'.length);
+      if (nodeId) selectNode(nodeId, false);
+    } else if (href.startsWith('#flow:')) {
+      const edgeId = href.slice('#flow:'.length);
+      if (edgeId) showEdgeDetail(edgeId);
+    } else if (href.startsWith('#interface:')) {
+      const ifaceId = href.slice('#interface:'.length);
+      if (ifaceId) showInterfaceDetail(ifaceId);
+    }
+  } else if (msg.event === 'click' && msg.data) {
+    const hit = resolveDiagramEntity(msg.data, msg.ids);
+    traceDrawio('click-resolved', hit || 'none');
+    if (hit?.kind === 'node') {
+      selectNode(hit.id, false);
+    } else if (hit?.kind === 'edge') {
+      showEdgeDetail(hit.id);
+    } else {
+      // Fallback for payloads that provide UserObject attrs directly.
+      handleDiagramClick(msg.data);
+    }
+  } else if (msg.event === 'select') {
+    const hit = resolveDiagramEntity(msg.data || {}, msg.ids);
+    traceDrawio('select-resolved', hit || 'none');
+    if (hit?.kind === 'node') {
+      selectNode(hit.id, false);
+    } else if (hit?.kind === 'edge') {
+      showEdgeDetail(hit.id);
+    }
+  } else if (msg.event === 'export') {
+    // draw.io returns the XML compressed inside <mxfile><diagram>…</diagram></mxfile>.
+    // Decompress first, then route to the appropriate handler.
+    const isSaveLayout = _saveLayoutPending;
+    const isReattach   = _reattachExportPending;
+    if (isSaveLayout) { _saveLayoutPending = false; _reattachExportPending = false; }
+    if (isReattach)   { _reattachExportPending = false; }
+    if (isSaveLayout || isReattach) {
+      decompressMxfile(msg.xml || '').then(innerXml => {
+        if (isSaveLayout) {
+          const positions = parseAndSavePositions(innerXml);
+          if (!positions) {
+            showBanner('Save failed — could not read positions from diagram export.', 'error');
+            return;
+          }
+
+          saveLayoutToApi(positions).then((savedToApi) => {
+            clearDrawioModifiedState(savedToApi ? 'Layout saved.' : 'Layout saved locally.');
+            showBanner(
+              savedToApi ? 'Layout saved.' : 'Layout saved locally, but backend persistence failed.',
+              savedToApi ? 'success' : 'error'
+            );
+            setTimeout(hideBanner, 3000);
+          });
+        } else {
+          handlePositionChange(innerXml);
+        }
+      });
+    }
+  } else if (msg.event === 'save' && !_reattaching) {
+    clearTimeout(_reattachTimer);
+    _reattachTimer = setTimeout(requestReattachExport, 400);
+  } else if (msg.event === 'error') {
+    showFallback();
+  }
+}
+
+function sendXmlToDrawio(xml) {
+  const iframe = document.getElementById('diagram-iframe');
+  if (!diagramReady) { pendingXml = xml; return; }
+  if (!iframeOk) { renderFallback(graphData); return; }
+  try {
+    iframe.contentWindow.postMessage(
+      JSON.stringify({ action: 'load', xml }),
+      '*'
+    );
+  } catch (e) {
+    showFallback();
+  }
+}
+
+function showFallback() {
+  iframeOk = false;
+  document.getElementById('diagram-iframe').style.display = 'none';
+  document.getElementById('diagram-fallback').style.display = 'block';
+  hideSpinner();
+  if (graphData) renderFallback(graphData);
+}
+
+// shows the Components and Flows in the diagram in text mode as two tables
+// with basic details about each, so the user can at least see the data if 
+// draw.io fails to load for some reason.
+function renderFallback(data) {
+  const { components, flows } = data;
+  const fc = document.getElementById('fallback-content');
+  fc.innerHTML = `
+    <p style="margin-bottom:8px;font-size:12px;color:var(--text-muted)">${components.length} components · ${flows.length} flows</p>
+    <h4 style="margin-bottom:6px">Components</h4>
+    <table>
+      <thead><tr><th>Name</th><th>Type</th><th>Platform</th><th>Team</th><th>Auth</th></tr></thead>
+      <tbody>${components.map(n => `<tr>
+        <td>${esc(n.name)}</td><td>${esc(n.node_type)}</td>
+        <td>${esc(n.platform||'')}</td><td>${esc(n.team||'')}</td>
+        <td>${esc(n.auth_n||'')}</td></tr>`).join('')}</tbody>
+    </table>
+    <h4 style="margin-bottom:6px;margin-top:12px">Flows</h4>
+    <table>
+      <thead><tr><th>From</th><th>To</th><th>Protocol</th><th>Coupling</th><th>Auth</th></tr></thead>
+      <tbody>${flows.map(e => `<tr>
+        <td>${esc(e.source_name||e.source_id)}</td>
+        <td>${esc(e.target_name||e.target_id)}</td>
+        <td>${esc(e.protocol||'')}</td><td>${esc(e.coupling||'')}</td>
+        <td>${esc(e.auth_n||'')}</td></tr>`).join('')}</tbody>
+    </table>`;
+}
+
+/* -------------------------------------------------------
+   XML generation
+------------------------------------------------------- */
+
+/* -------------------------------------------------------
+   Legend — locked cell placed above-left of all components.
+   Rebuilt/moved every time buildDiagramXml is called so 
+   position always tracks the current bounding box.
+------------------------------------------------------- */
+function buildLegendXml(view, positions) {
+  const posValues = Object.values(positions);
+  if (posValues.length === 0) return '';
+
+  const LEGEND_W = 190, ROW_H = 17, PAD = 8, GAP = 16;
+
+  // Bounding box of all components
+  const minX = Math.min(...posValues.map(p => p.x));
+  const minY = Math.min(...posValues.map(p => p.y));
+
+  const def = VIEWS[view]?.legend;
+  if (!def) return '';
+
+  // Count rows: title (1) + per section: optional header (1) + items
+  let totalRows = 1;
+  for (const s of def.sections) {
+    if (s.header) totalRows += 1;
+    totalRows += s.items.length;
+  }
+  // Extra rows for index layer legend
+  if (showIndexLayer) totalRows += 3; // header + 2 items
+  const legendH = PAD * 2 + totalRows * ROW_H;
+  const legendX = minX - LEGEND_W - GAP;
+  const legendY = minY;
+
+  // Build inner HTML — & already escaped in header strings above
+  const lines = [`&lt;b&gt;${def.title}&lt;/b&gt;`];
+  for (const section of def.sections) {
+    if (section.header) {
+      lines.push(`&lt;br/&gt;&lt;i&gt;${section.header}&lt;/i&gt;`);
+    }
+    for (const item of section.items) {
+      const label = item.label.replace(/&/g, '&amp;amp;').replace(/</g, '&amp;lt;').replace(/>/g, '&amp;gt;');
+      lines.push(`&lt;br/&gt;&lt;font color=&quot;${item.color}&quot;&gt;${item.swatch}&lt;/font&gt; ${label}`);
+    }
+  }
+  if (showIndexLayer) {
+    const css = getComputedStyle(document.documentElement);
+    const idxCompColor = css.getPropertyValue('--idx-component-color').trim() || '#D946EF';
+    const idxFlowColor = css.getPropertyValue('--idx-flow-color').trim() || '#0EA5E9';
+    lines.push(`&lt;br/&gt;&lt;i&gt;Reference index&lt;/i&gt;`);
+    lines.push(`&lt;br/&gt;&lt;font color=&quot;${idxCompColor}&quot;&gt;◆&lt;/font&gt; Component ref (letter)`);
+    lines.push(`&lt;br/&gt;&lt;font color=&quot;${idxFlowColor}&quot;&gt;●&lt;/font&gt; Flow ref (number)`);
+  }
+
+  const value = lines.join('');
+
+  return `
+    <mxCell id="legend_0" vertex="1" parent="1" locked="1"
+      value="${value}"
+      style="text;html=1;align=left;verticalAlign=top;spacingTop=${PAD};spacingLeft=${PAD};spacingRight=${PAD};fillColor=#ffffff;strokeColor=#aaaaaa;rounded=1;fontSize=11;whiteSpace=wrap;locked=1;">
+      <mxGeometry x="${legendX}" y="${legendY}" width="${LEGEND_W}" height="${legendH}" as="geometry"/>
+    </mxCell>`;
+}
+
+function buildEdgeGeometryXml(route) {
+  const attrs = ['relative="1"', 'as="geometry"'];
+
+  if (route && Number.isFinite(route.x)) attrs.push(`x="${route.x}"`);
+  if (route && Number.isFinite(route.y)) attrs.push(`y="${route.y}"`);
+  if (route && Number.isFinite(route.width)) attrs.push(`width="${route.width}"`);
+  if (route && Number.isFinite(route.height)) attrs.push(`height="${route.height}"`);
+
+  const children = [];
+
+  if (route?.offset && Number.isFinite(route.offset.x) && Number.isFinite(route.offset.y)) {
+    children.push(`<mxPoint x="${route.offset.x}" y="${route.offset.y}" as="offset"/>`);
+  }
+
+  if (Array.isArray(route?.points) && route.points.length) {
+    children.push([
+      '<Array as="points">',
+      ...route.points
+        .filter((point) => Number.isFinite(point?.x) && Number.isFinite(point?.y))
+        .map((point) => `<mxPoint x="${point.x}" y="${point.y}"/>`),
+      '</Array>',
+    ].join(''));
+  }
+
+  if (!children.length) {
+    return `<mxGeometry ${attrs.join(' ')} />`;
+  }
+
+  return `<mxGeometry ${attrs.join(' ')}>${children.join('')}</mxGeometry>`;
+}
+
+function computeParallelFlowAutoRoutes(flows, positions, attachments) {
+  const NODE_W = 120, NODE_H = 50;
+  const groups = {};
+
+  function center(nodeId) {
+    const p = positions[nodeId];
+    if (!p) return null;
+    return { x: p.x + NODE_W / 2, y: p.y + NODE_H / 2 };
+  }
+
+  function laneOffsetsPx(count) {
+    if (count <= 1) return [0];
+    if (count === 2) return [-18, 18];
+    if (count === 3) return [-26, 0, 26];
+    if (count === 4) return [-36, -12, 12, 36];
+
+    const step = 16;
+    const start = -step * (count - 1) / 2;
+    return Array.from({ length: count }, (_, i) => start + i * step);
+  }
+
+  function edgeAxis(e) {
+    const face = attachments[e.edge_id];
+    if (face) {
+      const horizontalFaces =
+        (face.exitX === 0 || face.exitX === 1) &&
+        (face.entryX === 0 || face.entryX === 1);
+      return horizontalFaces ? 'x' : 'y';
+    }
+    const s0 = center(e.source_id);
+    const t0 = center(e.target_id);
+    return !!(s0 && t0 && Math.abs(t0.x - s0.x) >= Math.abs(t0.y - s0.y)) ? 'x' : 'y';
+  }
+
+  function anchorPoint(nodeId, faceX, faceY) {
+    const p = positions[nodeId];
+    if (!p) return null;
+    return { x: p.x + faceX * NODE_W, y: p.y + faceY * NODE_H };
+  }
+
+  for (const e of flows) {
+    if (!positions[e.source_id] || !positions[e.target_id]) continue;
+    const key = [e.source_id, e.target_id].sort().join('|');
+    (groups[key] ??= []).push(e);
+  }
+
+  const result = {};
+  for (const group of Object.values(groups)) {
+    if (group.length <= 1) continue;
+
+    const enriched = group
+      .map((e) => {
+        const axis = edgeAxis(e);
+        const face = attachments[e.edge_id];
+        if (!face) return null;
+
+        const sourceAnchor = anchorPoint(e.source_id, face.exitX, face.exitY);
+        const targetAnchor = anchorPoint(e.target_id, face.entryX, face.entryY);
+        if (!sourceAnchor || !targetAnchor) return null;
+
+        return {
+          edge: e,
+          axis,
+          sourceAnchor,
+          targetAnchor,
+          keyPerp: axis === 'x' ? sourceAnchor.y : sourceAnchor.x,
+          deltaMain: axis === 'x'
+            ? (targetAnchor.x - sourceAnchor.x)
+            : (targetAnchor.y - sourceAnchor.y),
+        };
+      })
+      .filter(Boolean);
+
+    const byAxis = { x: [], y: [] };
+    enriched.forEach((item) => byAxis[item.axis].push(item));
+
+    for (const axis of ['x', 'y']) {
+      const items = byAxis[axis];
+      if (items.length <= 1) continue;
+
+      items.sort((a, b) => {
+        if (a.keyPerp !== b.keyPerp) return a.keyPerp - b.keyPerp;
+        return a.edge.edge_id < b.edge.edge_id ? -1 : 1;
+      });
+
+      const meanDelta = items.reduce((sum, item) => sum + item.deltaMain, 0) / items.length;
+      const baseOffsets = laneOffsetsPx(items.length);
+      const offsets = meanDelta < 0 ? [...baseOffsets].reverse() : baseOffsets;
+
+      items.forEach((item, i) => {
+        const lane = offsets[i] || 0;
+        if (axis === 'x') {
+          const corridorX = Math.round((item.sourceAnchor.x + item.targetAnchor.x) / 2 + lane);
+          result[item.edge.edge_id] = {
+            points: [
+              { x: corridorX, y: Math.round(item.sourceAnchor.y) },
+              { x: corridorX, y: Math.round(item.targetAnchor.y) },
+            ],
+          };
+        } else {
+          const corridorY = Math.round((item.sourceAnchor.y + item.targetAnchor.y) / 2 + lane);
+          result[item.edge.edge_id] = {
+            points: [
+              { x: Math.round(item.sourceAnchor.x), y: corridorY },
+              { x: Math.round(item.targetAnchor.x), y: corridorY },
+            ],
+          };
+        }
+      });
+    }
+  }
+
+  return result;
+}
+
+function buildDiagramXml(components, flows, centerId, posOverride = null, edgeRoutesOverride = undefined, interfaces = null) {
+  if (interfaces === null) interfaces = graphData?.interfaces || [];
+  const cells = [];
+  const pos = posOverride || layoutPositions(components, centerId);
+  const { attachments, interfaceSlots, edgeFaces } = computeEdgeAttachments(flows, pos);
+  const parallelAutoRoutes = computeParallelFlowAutoRoutes(flows, pos, attachments);
+  const includeLinks = diagramMode === 'browse';
+  const edgeRoutes = edgeRoutesOverride === undefined ? loadSavedEdgeRoutes() : (edgeRoutesOverride || {});
+
+  const NODE_W = 120, NODE_H = 50;
+  const IFACE_W = 24, IFACE_H = 16;
+
+  components.forEach(n => {
+    const p = pos[n.node_id] || { x: 100, y: 100 };
+    const style = nodeStyle(n, currentView);
+    const label = nodeXmlLabel(n, currentView);
+    const attrs = objToXmlAttrs(n);
+    const linkAttr = includeLinks ? ` link="#component:${n.node_id}"` : '';
+    cells.push(`
+      <UserObject label="${label}" ${attrs}${linkAttr} id="u_n_${n.node_id}">
+        <mxCell id="n_${n.node_id}" vertex="1" parent="1" style="${style}deletable=0;">
+          <mxGeometry x="${p.x}" y="${p.y}" width="${NODE_W}" height="${NODE_H}" as="geometry"/>
+        </mxCell>
+      </UserObject>`);
+  });
+
+  // Render interface cells as children of their component
+  const ifaceMap = {};
+  (interfaces || []).forEach(i => { ifaceMap[i.interface_id] = i; });
+  const usedInterfaces = new Set();
+  flows.forEach(e => {
+    if (e.source_interface_id) usedInterfaces.add(e.source_interface_id);
+    if (e.target_interface_id) usedInterfaces.add(e.target_interface_id);
+  });
+
+  for (const [ifaceId, placements] of Object.entries(interfaceSlots)) {
+    const iface = ifaceMap[ifaceId];
+    if (!iface || !usedInterfaces.has(ifaceId)) continue;
+
+    const style = ifaceStyle(iface, currentView) + 'deletable=0;movable=0;';
+    const label = ifaceXmlLabel(iface, currentView);
+    const linkAttr = includeLinks ? ` link="#interface:${ifaceId}"` : '';
+
+    for (const { nodeId, face, fraction } of placements) {
+      let relX, relY;
+      if (face === 'right')  { relX = NODE_W - IFACE_W / 2; relY = fraction * NODE_H - IFACE_H / 2; }
+      if (face === 'left')   { relX = -IFACE_W / 2;          relY = fraction * NODE_H - IFACE_H / 2; }
+      if (face === 'bottom') { relX = fraction * NODE_W - IFACE_W / 2; relY = NODE_H - IFACE_H / 2; }
+      if (face === 'top')    { relX = fraction * NODE_W - IFACE_W / 2; relY = -IFACE_H / 2; }
+
+      const cellId = `iface_${ifaceId}_${face}`;
+      const uoId = `u_iface_${ifaceId}_${face}`;
+      cells.push(`
+      <UserObject label="${label}"${linkAttr} interface_id="${ifaceId}" id="${uoId}">
+        <mxCell id="${cellId}" vertex="1" parent="u_n_${nodeId}"
+                style="${style}">
+          <mxGeometry x="${Math.round(relX)}" y="${Math.round(relY)}" width="${IFACE_W}" height="${IFACE_H}" as="geometry"/>
+        </mxCell>
+      </UserObject>`);
+    }
+  }
+
+  // Enrich flows with resolved interface attributes for view label/style functions
+  flows.forEach(e => {
+    const si = ifaceMap[e.source_interface_id];
+    const ti = ifaceMap[e.target_interface_id];
+    e._resolved_protocol = si?.protocol || ti?.protocol || e.protocol;
+    e._resolved_data_contract = si?.data_contract || ti?.data_contract || e.data_contract;
+  });
+
+  flows.forEach(e => {
+    const style = edgeStyle(e, currentView);
+    const label = edgeXmlLabel(e, currentView);
+    const attrs = objToXmlAttrs(e);
+    const arrows = arrowAttrs(resolveArrowDirectionForView(e, currentView));
+
+    // Determine edge source/target cell: interface cell if present, else component
+    const ef = edgeFaces[e.edge_id];
+    const sourceCell = e.source_interface_id && ef
+      ? `u_iface_${e.source_interface_id}_${ef.exitFace}`
+      : `u_n_${e.source_id}`;
+    const targetCell = e.target_interface_id && ef
+      ? `u_iface_${e.target_interface_id}_${ef.entryFace}`
+      : `u_n_${e.target_id}`;
+
+    // Connection point hints.
+    // For interface cells: exit/enter outward from the face the interface sits on.
+    // For component cells: use computed attachment points as before.
+    const a = attachments[e.edge_id];
+    // Outward-facing side of interface cell, based on which component face it sits on.
+    // Both source (exit) and target (entry) interfaces connect on their outward side.
+    const faceOutward = { right: [1, 0.5], left: [0, 0.5], bottom: [0.5, 1], top: [0.5, 0] };
+    let connStyle = '';
+    if (e.source_interface_id && ef) {
+      const [ex, ey] = faceOutward[ef.exitFace] || [0.5, 0.5];
+      connStyle += `exitX=${ex};exitY=${ey};exitDx=0;exitDy=0;exitPerimeter=0;`;
+    } else if (a) {
+      connStyle += `exitX=${a.exitX};exitY=${a.exitY};exitDx=0;exitDy=0;exitPerimeter=0;`;
+    }
+    if (e.target_interface_id && ef) {
+      const [nx, ny] = faceOutward[ef.entryFace] || [0.5, 0.5];
+      connStyle += `entryX=${nx};entryY=${ny};entryDx=0;entryDy=0;entryPerimeter=0;`;
+    } else if (a) {
+      connStyle += `entryX=${a.entryX};entryY=${a.entryY};entryDx=0;entryDy=0;entryPerimeter=0;`;
+    }
+    if (connStyle) connStyle += 'jettySize=18;';
+
+    const linkAttr = includeLinks ? ` link="#flow:${e.edge_id}"` : '';
+    const hasSavedRoute = !!edgeRoutes[e.edge_id];
+    const autoRoute = parallelAutoRoutes[e.edge_id] || null;
+    const hasAutoParallelLane = !hasSavedRoute && !!autoRoute;
+    const route = edgeRoutes[e.edge_id] || (hasAutoParallelLane ? autoRoute : null);
+    const geometryXml = buildEdgeGeometryXml(route);
+    cells.push(`
+      <UserObject label="${label}" ${attrs}${linkAttr} id="u_e_${e.edge_id}">
+        <mxCell id="e_${e.edge_id}" edge="1" source="${sourceCell}" target="${targetCell}"
+                parent="1" style="${style}${arrows}${connStyle}">
+          ${geometryXml}
+        </mxCell>
+      </UserObject>`);
+  });
+
+  const legendXml = buildLegendXml(currentView, pos);
+  if (legendXml) cells.push(legendXml);
+
+  // Index layer — toggleable reference badges (letters on components, numbers on flows)
+  const indexLayerCells = [];
+  if (showIndexLayer) {
+    const css = getComputedStyle(document.documentElement);
+    const IDX_COMP_COLOR = css.getPropertyValue('--idx-component-color').trim() || '#D946EF';
+    const IDX_FLOW_COLOR = css.getPropertyValue('--idx-flow-color').trim() || '#0EA5E9';
+    const IDX_FONT_COLOR = css.getPropertyValue('--idx-font-color').trim() || '#ffffff';
+    const IDX_FONT_SZ    = parseInt(css.getPropertyValue('--idx-font-size'), 10) || 12;
+    const DIAMOND_SZ     = parseInt(css.getPropertyValue('--idx-component-size'), 10) || 28;
+    const CIRCLE_SZ      = parseInt(css.getPropertyValue('--idx-flow-size'), 10) || 26;
+    const FLOW_OFFSET_Y  = parseInt(css.getPropertyValue('--idx-flow-offset-y'), 10) || -20;
+
+    const compFont = `fontColor=${IDX_FONT_COLOR};fontStyle=1;fontSize=${IDX_FONT_SZ};`;
+    const flowFont = `fontColor=${IDX_FONT_COLOR};fontStyle=1;fontSize=${IDX_FONT_SZ};`;
+
+    // Component diamonds — sequential letter at top-right corner
+    const sortedComponents = [...components].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+    sortedComponents.forEach((n, i) => {
+      const p = pos[n.node_id];
+      if (!p) return;
+      const letter = indexToLetter(i);
+      const dx = p.x + NODE_W - DIAMOND_SZ / 2;
+      const dy = p.y - DIAMOND_SZ / 2;
+      indexLayerCells.push(`
+      <mxCell id="idx_n_${n.node_id}" vertex="1" parent="idx_layer"
+              value="${letter}"
+              style="shape=rhombus;whiteSpace=wrap;html=1;fillColor=${IDX_COMP_COLOR};strokeColor=${IDX_COMP_COLOR};${compFont}deletable=0;movable=0;connectable=0;">
+        <mxGeometry x="${dx}" y="${dy}" width="${DIAMOND_SZ}" height="${DIAMOND_SZ}" as="geometry"/>
+      </mxCell>`);
+    });
+
+    // Flow circles — sequential number at midpoint between source and target, offset above the flow label
+    const sortedFlows = [...flows].sort((a, b) => {
+      const sa = `${a.source_name || a.source_id} ${a.target_name || a.target_id}`;
+      const sb = `${b.source_name || b.source_id} ${b.target_name || b.target_id}`;
+      return sa.localeCompare(sb);
+    });
+    sortedFlows.forEach((e, i) => {
+      const sp = pos[e.source_id], tp = pos[e.target_id];
+      if (!sp || !tp) return;
+      const mx = Math.round((sp.x + tp.x) / 2 + NODE_W / 2 - CIRCLE_SZ / 2);
+      const my = Math.round((sp.y + tp.y) / 2 + NODE_H / 2 - CIRCLE_SZ / 2 + FLOW_OFFSET_Y);
+      indexLayerCells.push(`
+      <mxCell id="idx_e_${e.edge_id}" vertex="1" parent="idx_layer"
+              value="${i + 1}"
+              style="ellipse;whiteSpace=wrap;html=1;fillColor=${IDX_FLOW_COLOR};strokeColor=${IDX_FLOW_COLOR};${flowFont}deletable=0;movable=0;connectable=0;aspect=fixed;">
+        <mxGeometry x="${mx}" y="${my}" width="${CIRCLE_SZ}" height="${CIRCLE_SZ}" as="geometry"/>
+      </mxCell>`);
+    });
+  }
+
+  const idxLayerDef = showIndexLayer
+    ? '<mxCell id="idx_layer" parent="0" value="Reference Index" visible="1"/>'
+    : '';
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<mxGraphModel dx="1200" dy="800" grid="0" tooltips="1" connect="0" arrows="1"
+              fold="0" page="0" pageScale="1" pageWidth="1169" pageHeight="827"
+              math="0" shadow="0">
+  <root>
+    <mxCell id="0"/><mxCell id="1" parent="0"/>
+    ${idxLayerDef}
+    ${cells.join('\n    ')}
+    ${indexLayerCells.join('\n    ')}
+  </root>
+</mxGraphModel>`;
+}
+
+/* -------------------------------------------------------
+   Edge attachment point calculator
+   Slot positions are spread along each face.
+
+   Algorithm: sort-by-perpendicular-position.
+   For each node+face, collect all flows that use it and sort them
+   by the perpendicular coordinate of the OTHER endpoint:
+     - left/right face → sort by y of other node (top first)
+     - top/bottom face → sort by x of other node (left first)
+   Assign slot indices in that sorted order so connections never cross
+   and the topmost/leftmost target always gets the topmost/leftmost slot.
+------------------------------------------------------- */
+function computeEdgeAttachments(flows, positions) {
+  const NODE_W = 120, NODE_H = 50;
+  const MIN_FACE_GAP = 36;
+
+  function center(nodeId) {
+    const p = positions[nodeId];
+    return p ? { x: p.x + NODE_W / 2, y: p.y + NODE_H / 2 } : { x: 0, y: 0 };
+  }
+  function rect(nodeId) {
+    const p = positions[nodeId];
+    if (!p) return null;
+    return {
+      left: p.x,
+      right: p.x + NODE_W,
+      top: p.y,
+      bottom: p.y + NODE_H,
+      cx: p.x + NODE_W / 2,
+      cy: p.y + NODE_H / 2,
+    };
+  }
+  function chooseFaces(sourceId, targetId) {
+    const sr = rect(sourceId);
+    const tr = rect(targetId);
+    if (!sr || !tr) return null;
+
+    const horizontalGap = sr.right < tr.left
+      ? tr.left - sr.right
+      : (tr.right < sr.left ? sr.left - tr.right : 0);
+    const verticalGap = sr.bottom < tr.top
+      ? tr.top - sr.bottom
+      : (tr.bottom < sr.top ? sr.top - tr.bottom : 0);
+
+    const horizontalAvailable = horizontalGap > 0;
+    const verticalAvailable = verticalGap > 0;
+
+    if (horizontalAvailable && verticalAvailable) {
+      if (verticalGap < MIN_FACE_GAP && horizontalGap >= MIN_FACE_GAP) {
+        return sr.cx <= tr.cx
+          ? { exitFace: 'right', entryFace: 'left' }
+          : { exitFace: 'left', entryFace: 'right' };
+      }
+      if (horizontalGap < MIN_FACE_GAP && verticalGap >= MIN_FACE_GAP) {
+        return sr.cy <= tr.cy
+          ? { exitFace: 'bottom', entryFace: 'top' }
+          : { exitFace: 'top', entryFace: 'bottom' };
+      }
+    }
+
+    if (horizontalAvailable && (!verticalAvailable || horizontalGap <= verticalGap)) {
+      return sr.cx <= tr.cx
+        ? { exitFace: 'right', entryFace: 'left' }
+        : { exitFace: 'left', entryFace: 'right' };
+    }
+
+    if (verticalAvailable) {
+      return sr.cy <= tr.cy
+        ? { exitFace: 'bottom', entryFace: 'top' }
+        : { exitFace: 'top', entryFace: 'bottom' };
+    }
+
+    const dx = tr.cx - sr.cx;
+    const dy = tr.cy - sr.cy;
+    if (Math.abs(dx) >= Math.abs(dy)) {
+      return dx >= 0
+        ? { exitFace: 'right', entryFace: 'left' }
+        : { exitFace: 'left', entryFace: 'right' };
+    }
+    return dy >= 0
+      ? { exitFace: 'bottom', entryFace: 'top' }
+      : { exitFace: 'top', entryFace: 'bottom' };
+  }
+  // The axis perpendicular to a face (= the axis along which slots are spread)
+  function perpCoord(face, c) {
+    return (face === 'left' || face === 'right') ? c.y : c.x;
+  }
+  function slotFractions(count) {
+    if (count <= 1) return [0.5];
+    if (count === 2) return [0.25, 0.75];
+    if (count === 3) return [0.25, 0.5, 0.75];
+
+    const step = 1 / (count + 1);
+    return Array.from({ length: count }, (_, index) => step * (index + 1));
+  }
+  function facePoint(face, fraction) {
+    if (face === 'right') return [1, fraction];
+    if (face === 'left') return [0, fraction];
+    if (face === 'bottom') return [fraction, 1];
+    return [fraction, 0];
+  }
+
+  // Pass 1 — choose exit/entry face for every edge
+  const edgeFaces = {};
+  for (const e of flows) {
+    if (!positions[e.source_id] || !positions[e.target_id]) continue;
+    const faces = chooseFaces(e.source_id, e.target_id);
+    if (!faces) continue;
+    edgeFaces[e.edge_id] = faces;
+  }
+
+  // Pass 2 — group flows by (nodeId|face), recording the perp coord of the OTHER endpoint
+  // Each item also carries an interfaceId so flows sharing an interface share a single slot.
+  const groups = {}; // key -> [{edgeId, perp, isEntry, interfaceId}]
+  for (const e of flows) {
+    const ef = edgeFaces[e.edge_id];
+    if (!ef) continue;
+    const sc = center(e.source_id), tc = center(e.target_id);
+    const push = (nodeId, face, otherC, isEntry, ifaceId) => {
+      const key = `${nodeId}|${face}`;
+      (groups[key] ??= []).push({ edgeId: e.edge_id, perp: perpCoord(face, otherC), isEntry, interfaceId: ifaceId || null });
+    };
+    push(e.source_id, ef.exitFace,  tc, false, e.source_interface_id);
+    push(e.target_id, ef.entryFace, sc, true,  e.target_interface_id);
+  }
+
+  // Pass 3 — deduplicate by interface, sort, and assign slot indices.
+  // Flows sharing the same interface on the same face occupy a single slot.
+  const assignment = {}; // edgeId -> {exitSlot?, entrySlot?}
+  const interfaceSlots = {}; // interfaceId -> [{nodeId, face, fraction}]
+  for (const [groupKey, group] of Object.entries(groups)) {
+    // Build unique slot occupants: either an interfaceId or an individual edgeId
+    const occupantMap = new Map(); // occupantKey -> {perp, items:[]}
+    for (const item of group) {
+      const key = item.interfaceId || `edge:${item.edgeId}`;
+      if (!occupantMap.has(key)) {
+        occupantMap.set(key, { perp: item.perp, items: [], interfaceId: item.interfaceId });
+      }
+      occupantMap.get(key).items.push(item);
+    }
+
+    const occupants = [...occupantMap.entries()].sort(
+      ([, a], [, b]) => a.perp !== b.perp ? a.perp - b.perp : 0
+    );
+    const slots = slotFractions(occupants.length);
+
+    occupants.forEach(([, occupant], rank) => {
+      const fraction = slots[rank];
+      for (const item of occupant.items) {
+        (assignment[item.edgeId] ??= {})[item.isEntry ? 'entrySlot' : 'exitSlot'] = fraction;
+      }
+      // Record interface placement
+      if (occupant.interfaceId) {
+        const [nodeId, face] = groupKey.split('|');
+        (interfaceSlots[occupant.interfaceId] ??= []).push({ nodeId, face, fraction });
+      }
+    });
+  }
+
+  // Pass 4 — build result
+  const result = {};
+  for (const e of flows) {
+    const ef = edgeFaces[e.edge_id];
+    if (!ef) continue;
+    const a = assignment[e.edge_id];
+    if (!a || a.exitSlot == null || a.entrySlot == null) continue;
+    const [exitX, exitY]   = facePoint(ef.exitFace, a.exitSlot);
+    const [entryX, entryY] = facePoint(ef.entryFace, a.entrySlot);
+    result[e.edge_id] = { exitX, exitY, entryX, entryY };
+  }
+  return { attachments: result, interfaceSlots, edgeFaces };
+}
+
+/* -------------------------------------------------------
+   Layout: circular, centre node at origin + outer ring
+   _circleLayout() is the pure computation.
+   layoutPositions() overlays server-saved positions on top of the
+   computed fallback layout for components that do not yet have a
+   persisted location.
+------------------------------------------------------- */
+function _circleLayout(components, centerId) {
+  const pos = {};
+  const W = 700, H = 500, cx = W / 2, cy = H / 2;
+  const R1 = 180, R2 = 340, R3 = 500;
+
+  if (!centerId || !components.find(n => n.node_id === centerId)) {
+    components.forEach((n, i) => {
+      const angle = (2 * Math.PI * i) / components.length - Math.PI / 2;
+      pos[n.node_id] = {
+        x: Math.round(cx + R1 * Math.cos(angle)) - 60,
+        y: Math.round(cy + R1 * Math.sin(angle)) - 25,
+      };
+    });
+    return pos;
+  }
+
+  const hop1 = new Set();
+  const hop2 = new Set();
+  const hop3 = new Set();
+  const flowsOf = (id) => (graphData?.flows || []).filter(
+    e => e.source_id === id || e.target_id === id
+  );
+
+  flowsOf(centerId).forEach(e => {
+    const nb = e.source_id === centerId ? e.target_id : e.source_id;
+    if (nb !== centerId) hop1.add(nb);
+  });
+  hop1.forEach(h1 => {
+    flowsOf(h1).forEach(e => {
+      const nb = e.source_id === h1 ? e.target_id : e.source_id;
+      if (nb !== centerId && !hop1.has(nb)) hop2.add(nb);
+    });
+  });
+  hop2.forEach(h2 => {
+    flowsOf(h2).forEach(e => {
+      const nb = e.source_id === h2 ? e.target_id : e.source_id;
+      if (nb !== centerId && !hop1.has(nb) && !hop2.has(nb)) hop3.add(nb);
+    });
+  });
+
+  pos[centerId] = { x: cx - 60, y: cy - 25 };
+
+  [...hop1].forEach((id, i) => {
+    const angle = (2 * Math.PI * i) / hop1.size - Math.PI / 2;
+    pos[id] = {
+      x: Math.round(cx + R1 * Math.cos(angle)) - 60,
+      y: Math.round(cy + R1 * Math.sin(angle)) - 25,
+    };
+  });
+  [...hop2].forEach((id, i) => {
+    const angle = (2 * Math.PI * i) / hop2.size - Math.PI / 4;
+    pos[id] = {
+      x: Math.round(cx + R2 * Math.cos(angle)) - 60,
+      y: Math.round(cy + R2 * Math.sin(angle)) - 25,
+    };
+  });
+  [...hop3].forEach((id, i) => {
+    const angle = (2 * Math.PI * i) / hop3.size - Math.PI / 6;
+    pos[id] = {
+      x: Math.round(cx + R3 * Math.cos(angle)) - 60,
+      y: Math.round(cy + R3 * Math.sin(angle)) - 25,
+    };
+  });
+  components.forEach(n => { if (!pos[n.node_id]) pos[n.node_id] = { x: 20, y: 20 }; });
+  return pos;
+}
+
+function layoutPositions(components, centerId) {
+  const saved = loadSavedPositions();
+  const computed = _circleLayout(components, centerId);
+  const pos = { ...computed };
+  components.forEach(n => { if (saved[n.node_id] != null) pos[n.node_id] = saved[n.node_id]; });
+  return pos;
+}
+
+/* -------------------------------------------------------
+   Save / Reset layout
+------------------------------------------------------- */
+function saveLayout() {
+  if (!diagramReady || !iframeOk) {
+    showBanner('Diagram not ready — try again once it has loaded.');
+    return;
+  }
+  _saveLayoutPending = true;
+  document.getElementById('diagram-iframe').contentWindow.postMessage(
+    JSON.stringify({ action: 'export', format: 'xml' }),
+    '*'
+  );
+  // Fallback: if draw.io doesn't respond within 4 s, cancel
+  setTimeout(() => { _saveLayoutPending = false; }, 4000);
+}
+
+async function resetLayout() {
+  try {
+    await resetLayoutInApi();
+    clearDrawioModifiedState('Layout reset.');
+    await refreshDiagram();
+    showBanner('Layout reset.', 'success');
+    setTimeout(hideBanner, 2500);
+  } catch (e) {
+    showBanner('Reset failed: ' + e.message);
+  }
+}
+
+// Parse the XML returned by draw.io exportComplete, extract node positions,
+// and update the in-memory copy of the server layout. Returns the full
+// position map on success.
+function parsePointAttrs(node) {
+  if (!node) return null;
+  const x = parseFloat(node.getAttribute('x'));
+  const y = parseFloat(node.getAttribute('y'));
+  if (Number.isNaN(x) || Number.isNaN(y)) return null;
+  return { x, y };
+}
+
+function parseEdgeRoute(geom) {
+  if (!geom) return null;
+
+  const route = {};
+  const x = parseFloat(geom.getAttribute('x'));
+  const y = parseFloat(geom.getAttribute('y'));
+  const width = parseFloat(geom.getAttribute('width'));
+  const height = parseFloat(geom.getAttribute('height'));
+
+  if (!Number.isNaN(x)) route.x = x;
+  if (!Number.isNaN(y)) route.y = y;
+  if (!Number.isNaN(width)) route.width = width;
+  if (!Number.isNaN(height)) route.height = height;
+
+  const offsetPoint = parsePointAttrs(geom.querySelector('mxPoint[as="offset"]'));
+  if (offsetPoint) route.offset = offsetPoint;
+
+  const points = Array.from(geom.querySelectorAll('Array[as="points"] > mxPoint'))
+    .map(parsePointAttrs)
+    .filter(Boolean);
+  if (points.length) route.points = points;
+
+  return Object.keys(route).length ? route : null;
+}
+
+function extractLayoutStateFromXml(xml) {
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(xml, 'text/xml');
+    if (doc.querySelector('parsererror')) {
+      console.log('[reattach] XML parse error');
+      return null;
+    }
+
+    const nodes = {};
+    const edges = {};
+
+    doc.querySelectorAll('UserObject').forEach(obj => {
+      const nodeId = obj.getAttribute('node_id');
+      if (nodeId) {
+        const geom = obj.querySelector('mxCell[vertex="1"] mxGeometry');
+        if (!geom) return;
+        const x = parseFloat(geom.getAttribute('x'));
+        const y = parseFloat(geom.getAttribute('y'));
+        if (!Number.isNaN(x) && !Number.isNaN(y)) nodes[nodeId] = { x, y };
+        return;
+      }
+
+      const edgeId = obj.getAttribute('edge_id');
+      if (edgeId) {
+        const geom = obj.querySelector('mxCell[edge="1"] mxGeometry');
+        const route = parseEdgeRoute(geom);
+        if (route) edges[edgeId] = route;
+      }
+    });
+
+    doc.querySelectorAll('mxCell[vertex="1"]').forEach((cell) => {
+      const id = cell.getAttribute('id') || '';
+      if (!id.startsWith('n_')) return;
+      const nodeId = id.slice(2);
+      if (nodes[nodeId]) return;
+      const geom = cell.querySelector('mxGeometry');
+      if (!geom) return;
+      const x = parseFloat(geom.getAttribute('x'));
+      const y = parseFloat(geom.getAttribute('y'));
+      if (!Number.isNaN(x) && !Number.isNaN(y)) nodes[nodeId] = { x, y };
+    });
+
+    doc.querySelectorAll('mxCell[edge="1"]').forEach((cell) => {
+      const id = cell.getAttribute('id') || '';
+      if (!id.startsWith('e_')) return;
+      const edgeId = id.slice(2);
+      if (edges[edgeId]) return;
+      const geom = cell.querySelector('mxGeometry');
+      const route = parseEdgeRoute(geom);
+      if (route) edges[edgeId] = route;
+    });
+
+    const nodeCount = Object.keys(nodes).length;
+    const edgeCount = Object.keys(edges).length;
+    console.log('[reattach] layout parsed: nodes=', nodeCount, 'edges=', edgeCount);
+    if (!nodeCount && !edgeCount) {
+      console.log('[reattach] xml sample:', xml.slice(0, 400));
+      return null;
+    }
+
+    return { nodes, edges };
+  } catch (e) {
+    console.log('[reattach] extractLayoutStateFromXml threw:', e.message);
+    return null;
+  }
+}
+
+function parseAndSavePositions(xmlData) {
+  if (!xmlData || typeof xmlData !== 'string') return null;
+  const layoutState = extractLayoutStateFromXml(xmlData);
+  if (!layoutState?.nodes || !Object.keys(layoutState.nodes).length) return null;
+  saveLayoutState(layoutState);
+  return layoutState;
+}
+
+/* -------------------------------------------------------
+   draw.io mxfile decompressor
+   draw.io wraps exported XML as:
+     <mxfile><diagram>base64(deflate-raw(encodeURIComponent(mxGraphModel)))</diagram></mxfile>
+   This function extracts and decompresses the inner mxGraphModel XML.
+------------------------------------------------------- */
+async function decompressMxfile(xml) {
+  if (!xml) return '';
+  // If the XML is already a plain mxGraphModel (not wrapped), return as-is
+  if (!xml.includes('<mxfile')) return xml;
+  try {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(xml, 'text/xml');
+    const diagram = doc.querySelector('diagram');
+    if (!diagram) return xml;
+    const compressed = diagram.textContent.trim();
+    if (!compressed) return xml;
+
+    // base64 decode
+    const binStr = atob(compressed);
+    const bytes = new Uint8Array(binStr.length);
+    for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+
+    // inflate (raw deflate, no zlib header)
+    const ds = new DecompressionStream('deflate-raw');
+    const writer = ds.writable.getWriter();
+    writer.write(bytes);
+    writer.close();
+    const reader = ds.readable.getReader();
+    const chunks = [];
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+    }
+    const total = chunks.reduce((s, c) => s + c.length, 0);
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) { out.set(c, off); off += c.length; }
+    const inner = decodeURIComponent(new TextDecoder().decode(out));
+    console.log('[reattach] decompressed xml, length=' + inner.length);
+    return inner;
+  } catch (e) {
+    console.log('[reattach] decompressMxfile failed:', e.message);
+    return xml;
+  }
+}
+
+/* -------------------------------------------------------
+   Dynamic reattachment — fires 400 ms after last drag event
+------------------------------------------------------- */
+function requestReattachExport() {
+  if (!diagramReady || !iframeOk || !graphData) {
+    console.log('[reattach] requestReattachExport bailed: diagramReady=', diagramReady, 'iframeOk=', iframeOk, 'graphData=', !!graphData);
+    return;
+  }
+  console.log('[reattach] sending export request');
+  _reattachExportPending = true;
+  document.getElementById('diagram-iframe').contentWindow.postMessage(
+    JSON.stringify({ action: 'export', format: 'xml' }),
+    '*'
+  );
+  // Safety timeout — cancel if draw.io doesn't respond
+  setTimeout(() => { _reattachExportPending = false; }, 4000);
+}
+
+function handlePositionChange(xml) {
+  if (!xml) return;
+  console.log('[reattach] xml extracted, length=' + xml.length);
+  const newLayout = extractLayoutStateFromXml(xml);
+  if (!newLayout?.nodes || !graphData) {
+    console.log('[reattach] early exit: newLayout=', !!newLayout, 'graphData=', !!graphData);
+    return;
+  }
+
+  const saved = loadSavedLayoutState();
+  let anyChanged = false;
+
+  for (const [id, p] of Object.entries(newLayout.nodes || {})) {
+    const s = saved.nodes[id];
+    if (!s || Math.abs((s.x || 0) - p.x) > 1 || Math.abs((s.y || 0) - p.y) > 1) {
+      anyChanged = true;
+      break;
+    }
+  }
+
+  console.log('[reattach] anyChanged=', anyChanged, 'node count=', Object.keys(newLayout.nodes || {}).length);
+  if (!anyChanged && !_forceReattach) return;
+
+  // Reattach recomputes flow routing from node positions, so it intentionally
+  // clears any previously saved custom edge routes for this scoped layout.
+  const merged = {
+    nodes: { ...saved.nodes, ...(newLayout.nodes || {}) },
+    edges: {},
+  };
+  saveLayoutState(merged);
+  saveLayoutToApi(merged);
+
+  // Build a complete position map for all components in the current graph
+  const pos = {};
+  (graphData.components || []).forEach(n => {
+    pos[n.node_id] = merged.nodes[n.node_id] || { x: 0, y: 0 };
+  });
+
+  // Re-send diagram XML with recomputed attachment points
+  _reattaching = true;
+  _forceReattach = false;
+  sendXmlToDrawio(buildDiagramXml(graphData.components, graphData.flows, graphData.center, pos, {}));
+  setTimeout(() => { _reattaching = false; }, 800);
+}
+
+// Public entry point: triggered by the "Reattach Flows" button.
+// Requests a fresh export from draw.io, then the export handler
+// decompresses → extracts positions → recomputes and re-renders.
+function reattachFlows() {
+  if (!diagramReady || !iframeOk || !graphData) {
+    showBanner('Diagram not ready.');
+    return;
+  }
+  _forceReattach = true;
+  _reattachExportPending = true;
+  document.getElementById('diagram-iframe').contentWindow.postMessage(
+    JSON.stringify({ action: 'export', format: 'xml' }),
+    '*'
+  );
+  setTimeout(() => { _reattachExportPending = false; }, 4000);
+}
+
+/* -------------------------------------------------------
+   Diagram click handler
+------------------------------------------------------- */
+function handleDiagramClick(data) {
+  // data is the UserObject attributes from mxGraph
+  if (data.node_id) selectNode(data.node_id, false);
+  else if (data.edge_id) showEdgeDetail(data.edge_id);
+}
+
+/* -------------------------------------------------------
+   Node selection & detail
+------------------------------------------------------- */
+function selectNode(nodeId, centreDiagram = true) {
+  activeNodeId = nodeId;
+  renderNodeList(document.getElementById('search-input').value);
+
+  if (centreDiagram) {
+    document.getElementById('center-select').value = nodeId;
+    currentCenter = nodeId;
+    refreshDiagram();
+  }
+
+  loadNodeDetail(nodeId);
+}
+
+async function loadNodeDetail(nodeId) {
+  try {
+    const node = await apiFetch(`/api/components/${nodeId}`);
+    showNodeDetail(node);
+  } catch (e) {
+    showBanner('Failed to load node: ' + e.message);
+  }
+}
+
+function showNodeDetail(node) {
+  document.getElementById('detail-title').textContent = node.name;
+  const editBtn = document.getElementById('detail-edit-btn');
+  editBtn.style.display = 'inline-block';
+  editBtn.onclick = () => openEditNodeForm(node);
+
+  const fields = [
+    ['ID',             node.node_id],
+    ['State',          node.state_flag],
+    ['Type',           node.node_type],
+    ['Platform',       node.platform],
+    ['Team',           node.team],
+    ['Tier',           node.tier],
+    ['Classification', node.classification],
+    ['PII / PCI',      node.pii_classification],
+    ['Auth',           node.auth_n],
+    ['SLO (ms)',       node.slo_ms],
+    ['Source',         node.component_source || 'custom'],
+    ['Description',    node.description],
+    ['Created',        node.created_at],
+    ['Updated',        node.updated_at],
+  ];
+
+  const cmdbHtml = node.cmdb_code
+    ? `<div class="kv-key">CMDB</div><div class="kv-val">
+        <a href="${esc(CMDB_ROOT)}/${esc(node.cmdb_code)}" target="_blank"
+           style="color:var(--accent);text-decoration:none;">
+          ${esc(node.cmdb_code)} &#8599;
+        </a></div>`
+    : '<div class="kv-key">CMDB</div><div class="kv-val empty">—</div>';
+
+  const kvHtml = fields.map(([k, v]) =>
+    `<div class="kv-key">${k}</div><div class="kv-val ${v==null||v===''?'empty':''}">${v!=null&&v!==''?esc(String(v)):'—'}</div>`
+  ).join('') + cmdbHtml;
+
+  const flowsHtml = (node.flows || []).map(e => {
+    const dir = e.source_id === node.node_id ? '→' : '←';
+    const other = e.source_id === node.node_id ? e.target_name : e.source_name;
+    // Show process/data flow direction relative to this node
+    const procDir = e.process_flow_direction || '-';
+    const dataDir = e.data_flow_direction || '-';
+    const ifaceInfo = [];
+    if (e.source_interface_name) ifaceInfo.push(`src: ${e.source_interface_name}`);
+    if (e.target_interface_name) ifaceInfo.push(`tgt: ${e.target_interface_name}`);
+    const ifaceMeta = ifaceInfo.length ? `<div class="edge-card-meta" style="font-size:12px;color:#2563eb">${esc(ifaceInfo.join(' | '))}</div>` : '';
+    return `<div class="edge-card" onclick="showEdgeDetail('${e.edge_id}')">
+      <div class="edge-card-title">${dir} ${esc(other || e.target_id)}</div>
+      <div class="edge-card-meta">${[e.protocol, e.coupling, e.classification].filter(Boolean).join(' · ')}</div>
+      ${ifaceMeta}
+      <div class="edge-card-meta" style="font-size:12px;color:#888">Process: ${esc(procDir)} &nbsp;|&nbsp; Data: ${esc(dataDir)}</div>
+    </div>`;
+  }).join('') || '<div class="empty-state" style="padding:12px">No flows.</div>';
+
+  const ifaces = node.interfaces || [];
+  const ifacesHtml = ifaces.length
+    ? ifaces.map(iface => `
+      <div class="edge-card" onclick="showInterfaceDetail('${iface.interface_id}')">
+        <div class="edge-card-title">${esc(iface.name)}</div>
+        <div class="edge-card-meta">${[iface.role, iface.direction, iface.protocol].filter(Boolean).join(' · ')}</div>
+      </div>`).join('')
+    : '<div class="empty-state" style="padding:12px">No interfaces.</div>';
+
+  document.getElementById('detail-body').innerHTML = `
+    <div class="tabs">
+      <button class="tab-btn active" onclick="switchTab(this,'tab-node')">Component detail</button>
+      <button class="tab-btn" onclick="switchTab(this,'tab-flows')">Connected flows (${(node.flows||[]).length})</button>
+      <button class="tab-btn" onclick="switchTab(this,'tab-ifaces')">Interfaces (${ifaces.length})</button>
+    </div>
+    <div id="tab-node"><div class="kv-grid">${kvHtml}</div></div>
+    <div id="tab-flows" style="display:none">${flowsHtml}</div>
+    <div id="tab-ifaces" style="display:none">
+      <div style="display:flex;justify-content:flex-end;margin-bottom:10px;">
+        <button class="btn btn-primary btn-sm" onclick="renderInterfaceForm(null, '${node.node_id}')">+ Add Interface</button>
+      </div>
+      ${ifacesHtml}
+    </div>
+    <div style="margin-top:12px;padding-top:12px;border-top:1px solid #e5e7eb;">
+      <button class="btn btn-sm" onclick="removeNodeFromDiagram('${node.node_id}')">Remove from diagram</button>
+    </div>`;
+}
+
+async function showEdgeDetail(edgeId) {
+  try {
+    const edge = await apiFetch(`/api/flows/${edgeId}`);
+    document.getElementById('detail-title').textContent =
+      `${edge.source_name} → ${edge.target_name}`;
+    document.getElementById('detail-edit-btn').style.display = 'inline-block';
+    document.getElementById('detail-edit-btn').onclick = () => openEditEdgeForm(edge);
+
+    const fields = [
+      ['ID',               edge.edge_id],
+      ['State',            edge.state_flag],
+      ['Source',           edge.source_name],
+      ['Source interface', edge.source_interface_name],
+      ['Target',           edge.target_name],
+      ['Target interface', edge.target_interface_name],
+      ['Protocol',         edge.protocol],
+      ['Pattern',          edge.integration_pattern],
+      ['Coupling',         edge.coupling],
+      ['Auth',             edge.auth_n],
+      ['Encryption',       edge.encryption],
+      ['Classification',   edge.classification],
+      ['PII / PCI',        edge.pii_classification],
+      ['Data contract',    edge.data_contract],
+      ['Process flow',     edge.process_flow_direction],
+      ['Process initiator', edge.process_initiator_name || edge.process_initiator_id],
+      ['Data flow',        edge.data_flow_direction],
+      ['Network control',  edge.network_control],
+      ['Compliance tag',   edge.compliance_tag],
+      ['Owner team',       edge.owner_team],
+      ['Description',      edge.description],
+    ];
+    const kvHtml = fields.map(([k, v]) =>
+      `<div class="kv-key">${k}</div><div class="kv-val ${v==null||v===''?'empty':''}">${v!=null&&v!==''?esc(String(v)):'—'}</div>`
+    ).join('');
+
+    // Connected components tab
+    const compHtml = `<div class="edge-card" onclick="selectNode('${edge.source_id}')">
+      <div class="edge-card-title">Source: ${esc(edge.source_name || edge.source_id)}</div>
+      <div class="edge-card-meta">ID: ${esc(edge.source_id)}</div>
+    </div>
+    <div class="edge-card" onclick="selectNode('${edge.target_id}')">
+      <div class="edge-card-title">Target: ${esc(edge.target_name || edge.target_id)}</div>
+      <div class="edge-card-meta">ID: ${esc(edge.target_id)}</div>
+    </div>`;
+
+    document.getElementById('detail-body').innerHTML = `
+      <div class="tabs">
+        <button class="tab-btn active" onclick="switchTab(this,'tab-flow')">Flow detail</button>
+        <button class="tab-btn" onclick="switchTab(this,'tab-components')">Connected components</button>
+      </div>
+      <div id="tab-flow"><div class="kv-grid">${kvHtml}</div></div>
+      <div id="tab-components" style="display:none">${compHtml}</div>
+      <div style="margin-top:12px;padding-top:12px;border-top:1px solid #e5e7eb;">
+        <button class="btn btn-sm" onclick="removeEdgeFromDiagram('${edge.edge_id}')">Remove from diagram</button>
+      </div>`;
+  } catch (e) {
+    showBanner('Failed to load edge: ' + e.message);
+  }
+}
+
+async function showInterfaceDetail(ifaceId) {
+  try {
+    const iface = await apiFetch(`/api/interfaces/${ifaceId}`);
+    document.getElementById('detail-title').textContent = iface.name;
+    document.getElementById('detail-edit-btn').style.display = 'inline-block';
+    document.getElementById('detail-edit-btn').onclick = () => renderInterfaceForm(iface, iface.component_id);
+
+    const fields = [
+      ['ID',             iface.interface_id],
+      ['Component',      iface.component_name],
+      ['Direction',      iface.direction],
+      ['Role',           iface.role],
+      ['Protocol',       iface.protocol],
+      ['Auth',           iface.auth_n],
+      ['Classification', iface.classification],
+      ['PII / PCI',      iface.pii_classification],
+      ['Data contract',  iface.data_contract],
+      ['State',          iface.state_flag],
+      ['Description',    iface.description],
+      ['Created',        iface.created_at],
+      ['Updated',        iface.updated_at],
+    ];
+    const kvHtml = fields.map(([k, v]) =>
+      `<div class="kv-key">${k}</div><div class="kv-val ${v==null||v===''?'empty':''}">${v!=null&&v!==''?esc(String(v)):'—'}</div>`
+    ).join('');
+
+    document.getElementById('detail-body').innerHTML = `
+      <div class="kv-grid">${kvHtml}</div>
+      <div style="margin-top:12px;padding-top:12px;border-top:1px solid #e5e7eb;display:flex;gap:8px;">
+        <button class="btn btn-sm" onclick="selectNode('${iface.component_id}')">View component</button>
+        <button class="btn btn-sm btn-danger" onclick="deleteInterface('${iface.interface_id}', '${iface.component_id}')">Delete</button>
+      </div>`;
+  } catch (e) {
+    showBanner('Failed to load interface: ' + e.message);
+  }
+}
+
+function switchTab(btn, tabId) {
+  btn.closest('.tabs').querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+  btn.classList.add('active');
+  const body = document.getElementById('detail-body');
+  body.querySelectorAll('[id^="tab-"]').forEach(t => t.style.display = 'none');
+  document.getElementById(tabId).style.display = 'block';
+}
+
+function switchToEditMode() {
+  // Triggered by the Edit button — delegate based on context
+  // The edit button's onclick is set dynamically above
+}
+
+function clearDetail() {
+  document.getElementById('detail-title').textContent = 'Select a component';
+  document.getElementById('detail-edit-btn').style.display = 'none';
+  document.getElementById('detail-body').innerHTML = `
+    <div class="empty-state">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
+        <circle cx="12" cy="12" r="10"/><path d="M12 8v4m0 4h.01"/>
+      </svg>
+      Click a node in the diagram or sidebar to see details.
+    </div>`;
+}
+
+/* -------------------------------------------------------
+   Confirm dialog
+------------------------------------------------------- */
+function showConfirm(title, msg, cb) {
+  document.getElementById('confirm-title').textContent = title;
+  document.getElementById('confirm-msg').textContent   = msg;
+  confirmCb = cb;
+  document.getElementById('confirm-overlay').classList.add('show');
+}
+function hideConfirm() {
+  confirmCb = null;
+  document.getElementById('confirm-overlay').classList.remove('show');
+}
+function confirmDeleteAction() {
+  const cb = confirmCb;
+  hideConfirm();
+  if (cb) cb();
+}
+
+/* -------------------------------------------------------
+   Utility
+------------------------------------------------------- */
+function indexToLetter(i) {
+  let result = '';
+  do {
+    result = String.fromCharCode(65 + (i % 26)) + result;
+    i = Math.floor(i / 26) - 1;
+  } while (i >= 0);
+  return result;
+}
+
+function esc(s) {
+  if (s == null) return '';
+  return String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function objToXmlAttrs(obj) {
+  return Object.entries(obj)
+    .filter(([k, v]) => v != null && typeof v !== 'object')
+    .map(([k, v]) => `${k}="${esc(String(v))}"`)
+    .join(' ');
+}
+</script>
+</body>
+</html>

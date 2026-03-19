@@ -1,0 +1,18 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# SQLite database (generated from schema.sql + seed.sql)
+arch.db
+
+# IDE
+.vscode/
+
+# OS
+Thumbs.db
+.DS_Store
+
+# draw.io dev (large dependency)
+drawio-dev/

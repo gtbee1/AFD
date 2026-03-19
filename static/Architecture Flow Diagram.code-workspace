@@ -1,0 +1,11 @@
+{
+	"folders": [
+		{
+			"path": ".."
+		}
+	],
+	"settings": {
+		"bg3ModHelper.rootModPath": "d:\\Source\\Repos\\Architecture Flow Diagram",
+		"bg3ModHelper.packingPriority": 0
+	}
+}
