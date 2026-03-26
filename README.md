@@ -144,6 +144,18 @@ Current `app.py` runs Flask with `debug=True` for development. For production:
     - edit forms -> `POST`/`PUT`/`PATCH`/`DELETE` APIs
     - layout actions -> export XML from draw.io, recompute routes, persist via `/api/layout`
 
+### Diagram layout persistence
+
+Layouts (component positions and edge routes) are saved to the `diagram_layouts` table in `arch.db` via `/api/layout`. Each layout is keyed by a combination of view context (full graph, or center node + hop depth), so different subgraph views maintain independent layouts.
+
+**How it works:**
+1. Switch to **Layout mode** using the toggle button.
+2. Drag components to desired positions in the draw.io canvas.
+3. Click **Save Layout** to persist positions to the database.
+4. Click **Reset Layout** to clear saved positions and revert to the auto-computed circular layout.
+
+**Multi-user behaviour:** Layouts are stored in `arch.db` (SQLite). If multiple users share the same `arch.db` file (e.g. on a shared drive or central server), layout changes are visible to all users on their next reload. If each user runs a local copy, layouts are isolated per user. `arch.db` is excluded from git (`.gitignore`), so layouts are not version-controlled.
+
 ### Data model flow
 
 - Components can exist in:
@@ -151,6 +163,7 @@ Current `app.py` runs Flask with `debug=True` for development. For production:
    - `components_custom` (user-managed)
 - Unified component reads are done with a SQL `UNION ALL` (`components_all`) in `backend_routes.py`.
 - `flows` reference component `node_id` values.
+- Interfaces define named endpoints on components (e.g. `POST /orders`, `order-events-consumer`). Flows connect to interfaces rather than directly to components.
 - `/api/graph` returns either:
    - full graph, or
    - center/depth subgraph using hop expansion.

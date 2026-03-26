@@ -1,11 +1,11 @@
 <!DOCTYPE html>
 <!--
-  Architecture Graph — Single-file frontend
+  Architecture Graph - Single-file frontend
   Served by Flask from /static/index.html
 
   DATABRICKS MIGRATION
   Data layer: replace sqlite3.connect() with databricks.sql.connect()
-  Auth: requests will carry an Entra ID Bearer token — validate with
+  Auth: requests will carry an Entra ID Bearer token. Validate with
         Azure AD JWKS endpoint before passing to Unity Catalog
   Hosting: deploy index.html as a Databricks App (apps/your-app-name)
   Permissions: map owner_team field to Unity Catalog row filters
@@ -51,7 +51,7 @@
       <select id="view-select" onchange="onViewChange()"></select>
       <label for="center-select">Centre on</label>
       <select id="center-select" onchange="onCentreChange()">
-        <option value="">— Select a component —</option>
+        <option value="">- Select a component -</option>
       </select>
       <label>Depth</label>
       <div class="depth-toggle">
@@ -81,7 +81,7 @@
 
       <!-- Fallback if draw.io is unavailable -->
       <div id="diagram-fallback">
-        <h3 style="margin-bottom:12px">Diagram (text fallback — draw.io unavailable)</h3>
+        <h3 style="margin-bottom:12px">Diagram (text fallback, draw.io unavailable)</h3>
         <div id="fallback-content"></div>
       </div>
     </div>
@@ -144,7 +144,7 @@ let confirmCb     = null;  // callback for confirm dialog
 let _saveLayoutPending    = false;  // true while waiting for exportComplete (user Save Layout)
 let _reattachExportPending = false; // true while waiting for exportComplete (auto reattach)
 let _reattaching          = false;  // true while we are pushing reattach XML; suppresses save events
-let _reattachTimer        = null;   // debounce handle — fires 400 ms after last save event
+let _reattachTimer        = null;   // debounce handle: fires 400 ms after last save event
 let _forceReattach        = false;  // true when the user explicitly requests route recomputation
 const DRAWIO_TRACE = false;
 let drawioViewport = null;
@@ -238,7 +238,7 @@ async function apiFetch(path, opts = {}) {
 /* -------------------------------------------------------
    Bootstrap
 ------------------------------------------------------- */
-// Register the draw.io message listener once at parse time — never re-register inside handlers
+// Register the draw.io message listener once at parse time. Never re-register inside handlers.
 window.addEventListener('message', handleDrawioMessage);
 
 window.addEventListener('load', async () => {
@@ -401,7 +401,7 @@ function filterComponents() {
 function populateCentreDropdown() {
   const sel = document.getElementById('center-select');
   const cur = sel.value;
-  sel.innerHTML = '<option value="">— Select a component —</option>' +
+  sel.innerHTML = '<option value="">- Select a component -</option>' +
     allComponents.map(n => `<option value="${n.node_id}" ${n.node_id === cur ? 'selected' : ''}>${esc(n.name)}</option>`).join('');
 }
 
@@ -450,24 +450,11 @@ async function refreshDiagram() {
     let url = `/api/graph?center=${currentCenter}&depth=${currentDepth}`;
     const fetched = await apiFetch(url);
 
-    // Merge: keep any manually-added components/flows that aren't in the
-    // new API result, then deduplicate by id.
-    const prev = graphData || { components: [], flows: [] };
-    const nodeIds = new Set(fetched.components.map(n => n.node_id));
-    const edgeIds = new Set(fetched.flows.map(e => e.edge_id));
-
-    const mergedComponents = [
-      ...fetched.components,
-      ...(prev.components || []).filter(n => !nodeIds.has(n.node_id)),
-    ];
-    const mergedFlows = [
-      ...fetched.flows,
-      ...(prev.flows || []).filter(e => !edgeIds.has(e.edge_id)),
-    ];
-
+    // Use the API result directly: components, flows, and interfaces
+    // are already filtered to the requested center + depth.
     graphData = {
-      components: mergedComponents,
-      flows: mergedFlows,
+      components: fetched.components,
+      flows: fetched.flows,
       interfaces: fetched.interfaces || [],
       center: fetched.center,
     };
@@ -730,7 +717,7 @@ function handleDrawioMessage(ev) {
         if (isSaveLayout) {
           const positions = parseAndSavePositions(innerXml);
           if (!positions) {
-            showBanner('Save failed — could not read positions from diagram export.', 'error');
+            showBanner('Save failed: could not read positions from diagram export.', 'error');
             return;
           }
 
@@ -809,7 +796,7 @@ function renderFallback(data) {
 ------------------------------------------------------- */
 
 /* -------------------------------------------------------
-   Legend — locked cell placed above-left of all components.
+   Legend: locked cell placed above-left of all components.
    Rebuilt/moved every time buildDiagramXml is called so 
    position always tracks the current bounding box.
 ------------------------------------------------------- */
@@ -838,7 +825,7 @@ function buildLegendXml(view, positions) {
   const legendX = minX - LEGEND_W - GAP;
   const legendY = minY;
 
-  // Build inner HTML — & already escaped in header strings above
+  // Build inner HTML (& already escaped in header strings above)
   const lines = [`&lt;b&gt;${def.title}&lt;/b&gt;`];
   for (const section of def.sections) {
     if (section.header) {
@@ -1139,7 +1126,7 @@ function buildDiagramXml(components, flows, centerId, posOverride = null, edgeRo
   const legendXml = buildLegendXml(currentView, pos);
   if (legendXml) cells.push(legendXml);
 
-  // Index layer — toggleable reference badges (letters on components, numbers on flows)
+  // Index layer: toggleable reference badges (letters on components, numbers on flows)
   const indexLayerCells = [];
   if (showIndexLayer) {
     const css = getComputedStyle(document.documentElement);
@@ -1154,7 +1141,7 @@ function buildDiagramXml(components, flows, centerId, posOverride = null, edgeRo
     const compFont = `fontColor=${IDX_FONT_COLOR};fontStyle=1;fontSize=${IDX_FONT_SZ};`;
     const flowFont = `fontColor=${IDX_FONT_COLOR};fontStyle=1;fontSize=${IDX_FONT_SZ};`;
 
-    // Component diamonds — sequential letter at top-right corner
+    // Component diamonds: sequential letter at top-right corner
     const sortedComponents = [...components].sort((a, b) => (a.name || '').localeCompare(b.name || ''));
     sortedComponents.forEach((n, i) => {
       const p = pos[n.node_id];
@@ -1170,7 +1157,7 @@ function buildDiagramXml(components, flows, centerId, posOverride = null, edgeRo
       </mxCell>`);
     });
 
-    // Flow circles — sequential number at midpoint between source and target, offset above the flow label
+    // Flow circles: sequential number at midpoint between source and target, offset above the flow label
     const sortedFlows = [...flows].sort((a, b) => {
       const sa = `${a.source_name || a.source_id} ${a.target_name || a.target_id}`;
       const sb = `${b.source_name || b.source_id} ${b.target_name || b.target_id}`;
@@ -1309,7 +1296,7 @@ function computeEdgeAttachments(flows, positions) {
     return [fraction, 0];
   }
 
-  // Pass 1 — choose exit/entry face for every edge
+  // Pass 1: choose exit/entry face for every edge
   const edgeFaces = {};
   for (const e of flows) {
     if (!positions[e.source_id] || !positions[e.target_id]) continue;
@@ -1318,7 +1305,7 @@ function computeEdgeAttachments(flows, positions) {
     edgeFaces[e.edge_id] = faces;
   }
 
-  // Pass 2 — group flows by (nodeId|face), recording the perp coord of the OTHER endpoint
+  // Pass 2: group flows by (nodeId|face), recording the perp coord of the OTHER endpoint
   // Each item also carries an interfaceId so flows sharing an interface share a single slot.
   const groups = {}; // key -> [{edgeId, perp, isEntry, interfaceId}]
   for (const e of flows) {
@@ -1333,7 +1320,7 @@ function computeEdgeAttachments(flows, positions) {
     push(e.target_id, ef.entryFace, sc, true,  e.target_interface_id);
   }
 
-  // Pass 3 — deduplicate by interface, sort, and assign slot indices.
+  // Pass 3: deduplicate by interface, sort, and assign slot indices.
   // Flows sharing the same interface on the same face occupy a single slot.
   const assignment = {}; // edgeId -> {exitSlot?, entrySlot?}
   const interfaceSlots = {}; // interfaceId -> [{nodeId, face, fraction}]
@@ -1366,7 +1353,7 @@ function computeEdgeAttachments(flows, positions) {
     });
   }
 
-  // Pass 4 — build result
+  // Pass 4: build result
   const result = {};
   for (const e of flows) {
     const ef = edgeFaces[e.edge_id];
@@ -1467,7 +1454,7 @@ function layoutPositions(components, centerId) {
 ------------------------------------------------------- */
 function saveLayout() {
   if (!diagramReady || !iframeOk) {
-    showBanner('Diagram not ready — try again once it has loaded.');
+    showBanner('Diagram not ready. Try again once it has loaded.');
     return;
   }
   _saveLayoutPending = true;
@@ -1652,7 +1639,7 @@ async function decompressMxfile(xml) {
 }
 
 /* -------------------------------------------------------
-   Dynamic reattachment — fires 400 ms after last drag event
+   Dynamic reattachment: fires 400 ms after last drag event
 ------------------------------------------------------- */
 function requestReattachExport() {
   if (!diagramReady || !iframeOk || !graphData) {
@@ -1665,7 +1652,7 @@ function requestReattachExport() {
     JSON.stringify({ action: 'export', format: 'xml' }),
     '*'
   );
-  // Safety timeout — cancel if draw.io doesn't respond
+  // Safety timeout: cancel if draw.io doesn't respond
   setTimeout(() => { _reattachExportPending = false; }, 4000);
 }
 
@@ -1794,10 +1781,10 @@ function showNodeDetail(node) {
            style="color:var(--accent);text-decoration:none;">
           ${esc(node.cmdb_code)} &#8599;
         </a></div>`
-    : '<div class="kv-key">CMDB</div><div class="kv-val empty">—</div>';
+    : '<div class="kv-key">CMDB</div><div class="kv-val empty">-</div>';
 
   const kvHtml = fields.map(([k, v]) =>
-    `<div class="kv-key">${k}</div><div class="kv-val ${v==null||v===''?'empty':''}">${v!=null&&v!==''?esc(String(v)):'—'}</div>`
+    `<div class="kv-key">${k}</div><div class="kv-val ${v==null||v===''?'empty':''}">${v!=null&&v!==''?esc(String(v)):'-'}</div>`
   ).join('') + cmdbHtml;
 
   const flowsHtml = (node.flows || []).map(e => {
@@ -1878,7 +1865,7 @@ async function showEdgeDetail(edgeId) {
       ['Description',      edge.description],
     ];
     const kvHtml = fields.map(([k, v]) =>
-      `<div class="kv-key">${k}</div><div class="kv-val ${v==null||v===''?'empty':''}">${v!=null&&v!==''?esc(String(v)):'—'}</div>`
+      `<div class="kv-key">${k}</div><div class="kv-val ${v==null||v===''?'empty':''}">${v!=null&&v!==''?esc(String(v)):'-'}</div>`
     ).join('');
 
     // Connected components tab
@@ -1929,7 +1916,7 @@ async function showInterfaceDetail(ifaceId) {
       ['Updated',        iface.updated_at],
     ];
     const kvHtml = fields.map(([k, v]) =>
-      `<div class="kv-key">${k}</div><div class="kv-val ${v==null||v===''?'empty':''}">${v!=null&&v!==''?esc(String(v)):'—'}</div>`
+      `<div class="kv-key">${k}</div><div class="kv-val ${v==null||v===''?'empty':''}">${v!=null&&v!==''?esc(String(v)):'-'}</div>`
     ).join('');
 
     document.getElementById('detail-body').innerHTML = `
@@ -1952,7 +1939,7 @@ function switchTab(btn, tabId) {
 }
 
 function switchToEditMode() {
-  // Triggered by the Edit button — delegate based on context
+  // Triggered by the Edit button. Delegates based on context.
   // The edit button's onclick is set dynamically above
 }
 

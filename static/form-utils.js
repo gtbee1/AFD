@@ -254,7 +254,7 @@ function openFlowManager() {
     return `
       <div class="edge-card" style="cursor:default">
         <div class="edge-card-title">${title}</div>
-        <div class="edge-card-meta">${meta || '—'}</div>
+        <div class="edge-card-meta">${meta || '-'}</div>
         <div style="margin-top:8px;display:flex;gap:8px;">
           <button type="button" class="btn btn-sm" onclick="openEditEdgeFormById('${e.edge_id}')">Edit</button>
           <button type="button" class="btn btn-sm" onclick="removeEdgeFromDiagram('${e.edge_id}')">Remove from diagram</button>
@@ -304,27 +304,27 @@ function renderEdgeForm(edge) {
       <div class="form-group">
         <label><span class="req">*</span> Source</label>
         <select name="source_id" required onchange="refreshInterfaceDropdowns()">
-          <option value="">— select —</option>${nodeOpts}
+          <option value="">- select -</option>${nodeOpts}
         </select>
         <div class="form-error" id="err-source_id"></div>
       </div>
       <div class="form-group">
         <label>Source interface</label>
         <select name="source_interface_id" id="sel-source-iface">
-          <option value="">— none (direct) —</option>
+          <option value="">- none (direct) -</option>
         </select>
       </div>
       <div class="form-group">
         <label><span class="req">*</span> Target</label>
         <select name="target_id" required onchange="refreshInterfaceDropdowns()">
-          <option value="">— select —</option>${nodeOptsTarget}
+          <option value="">- select -</option>${nodeOptsTarget}
         </select>
         <div class="form-error" id="err-target_id"></div>
       </div>
       <div class="form-group">
         <label>Target interface</label>
         <select name="target_interface_id" id="sel-target-iface">
-          <option value="">— none (direct) —</option>
+          <option value="">- none (direct) -</option>
         </select>
       </div>
       ${fieldSelectCustom('protocol', 'Protocol', PROTOCOLS, edge?.protocol)}
@@ -340,7 +340,7 @@ function renderEdgeForm(edge) {
       <div class="form-group">
         <label>Process initiator component</label>
         <select name="process_initiator_id">
-          <option value="">—</option>${nodeOptsInitiator}
+          <option value="">-</option>${nodeOptsInitiator}
         </select>
         <div class="form-help">Must be either the selected source or target component.</div>
         <div class="form-error" id="err-process_initiator_id"></div>
@@ -378,7 +378,7 @@ function _refreshIfaceSelect(selectId, componentId, currentIfaceId) {
   const sel = document.getElementById(selectId);
   if (!sel) return;
   const ifaces = (allInterfaces || []).filter(i => i.component_id === componentId);
-  sel.innerHTML = '<option value="">— none (direct) —</option>' +
+  sel.innerHTML = '<option value="">- none (direct) -</option>' +
     ifaces.map(i =>
       `<option value="${i.interface_id}" ${i.interface_id === currentIfaceId ? 'selected' : ''}>${esc(i.name)}${i.protocol ? ' (' + esc(i.protocol) + ')' : ''}</option>`
     ).join('');
@@ -540,7 +540,7 @@ function fieldSelect(name, label, options, current, required = false) {
   return `<div class="form-group">
     <label>${r}${label}</label>
     <select name="${name}" ${required ? 'required' : ''}>
-      ${required ? '' : '<option value="">—</option>'}
+      ${required ? '' : '<option value="">-</option>'}
       ${opts}
     </select>
     <div class="form-error" id="err-${name}"></div>
@@ -556,7 +556,7 @@ function fieldSelectCustom(name, label, options, current) {
   return `<div class="form-group">
     <label>${label}</label>
     <select name="${name}_select" onchange="toggleCustom(this,'${name}')">
-      <option value="">—</option>
+      <option value="">-</option>
       ${opts}
       <option value="__custom__" ${isCustom ? 'selected' : ''}>custom…</option>
     </select>
@@ -574,7 +574,7 @@ function toggleCustom(sel, name) {
   } else {
     inp.classList.remove('show');
     inp.value = sel.value === '' ? '' : sel.value;
-    // Keep hidden input in sync — just reuse the visible select value
+    // Keep hidden input in sync: just reuse the visible select value
   }
 }
 

@@ -395,7 +395,7 @@ def register_backend_routes(app, get_db, rows_to_list, row_to_dict, now_utc):
 
     @app.route("/api/components/<node_id>", methods=["PATCH"])
     def patch_node(node_id):
-        """Lightweight patch — only state_flag is supported.
+        """Lightweight patch: only state_flag is supported.
         Works for both CMDB-backed and custom components.
         """
         db = get_db()
