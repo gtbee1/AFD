@@ -1,11 +1,11 @@
 /* -------------------------------------------------------
-   views.js — Diagram view registry and label rendering.
+   views.js - Diagram view registry and label rendering.
 
    Everything here is deliberately free of DOM / fetch / draw.io
    concerns so it can be read, tested, and extended in isolation.
 
    Dependencies on the host page (index.html):
-     esc(s) — HTML-escape utility defined in the main script block.
+     esc(s) - HTML-escape utility defined in the main script block.
               Called only at render time so load order does not matter.
 
    To add a new view: add one entry to the VIEWS object below.
@@ -66,7 +66,7 @@ const NODE_TYPE_STYLES = {
   // component / client / external fall through to default grey
 };
 
-// flows.protocol — add one row when a new protocol is introduced in the DB
+// flows.protocol: add one row when a new protocol is introduced in the DB
 const PROTOCOL_EDGE_STYLES = {
   'HTTPS':   'strokeColor=#2563eb;',
   'gRPC':    'strokeColor=#0891b2;',
@@ -142,16 +142,16 @@ function formatPiiClassification(raw) {
 }
 
 /* -------------------------------------------------------
-   View registry — add a new view by adding one entry here.
+   View registry: add a new view by adding one entry here.
 
    Each view defines:
-     label         — display string for the <select> dropdown
-     nodeStyle(n)  — draw.io style suffix for a component node
-     edgeStyle(e)  — draw.io style suffix for a flow edge
-     nodeLabel(n)  — Array<LabelPart> rendered inside the component box
-     edgeLabel(e)  — Array<LabelPart> rendered on the flow arrow
-     arrowDir(e)   — 'outbound' | 'inbound' | 'bidirectional' | null
-     legend        — { title, sections } for the in-diagram legend box
+     label         - display string for the <select> dropdown
+     nodeStyle(n)  - draw.io style suffix for a component node
+     edgeStyle(e)  - draw.io style suffix for a flow edge
+     nodeLabel(n)  - Array<LabelPart> rendered inside the component box
+     edgeLabel(e)  - Array<LabelPart> rendered on the flow arrow
+     arrowDir(e)   - 'outbound' | 'inbound' | 'bidirectional' | null
+     legend        - { title, sections } for the in-diagram legend box
 
    LabelPart: { text?, bold?, italic?, fontSize?, color? }
    A part whose text is falsy is silently omitted by labelPartsToHtml.
@@ -208,7 +208,7 @@ const VIEWS = {
     legend: {
       title: 'Security',
       sections: [
-        { header: 'Auth — components, interfaces &amp; flows', items: [
+        { header: 'Auth (components, interfaces &amp; flows)', items: [
           { swatch: '■', color: '#82b366', label: 'mTLS' },
           { swatch: '■', color: '#059669', label: 'IAM' },
           { swatch: '■', color: '#d6b656', label: 'JWT' },
@@ -302,7 +302,7 @@ const VIEWS = {
 };
 
 /* -------------------------------------------------------
-   Thin dispatchers — called by buildDiagramXml in index.html
+   Thin dispatchers: called by buildDiagramXml in index.html
 ------------------------------------------------------- */
 function nodeStyle(n, view) {
   return BASE_NODE + (VIEWS[view]?.nodeStyle(n) ?? '');
@@ -334,7 +334,7 @@ function arrowAttrs(dir) {
 
 /* -------------------------------------------------------
    Label rendering
-   encodeHtmlForXmlAttr — double-escapes HTML for placement
+   encodeHtmlForXmlAttr: double-escapes HTML for placement
    inside a draw.io UserObject label="..." XML attribute.
 ------------------------------------------------------- */
 function encodeHtmlForXmlAttr(html) {

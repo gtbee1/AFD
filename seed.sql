@@ -1,5 +1,5 @@
 -- Seed data: Order Management microservices system
--- 8 components, 18 interfaces, 11 flows — mix of sync/async, multi-level classification, mTLS/JWT auth
+-- 8 components, 18 interfaces, 11 flows. Mix of sync/async, multi-level classification, mTLS/JWT auth.
 
 INSERT OR IGNORE INTO components_cmdb
   (node_id, name, node_type, platform, team, tier, classification, pii_classification, auth_n, state_flag, slo_ms, cmdb_code, description)
@@ -13,7 +13,7 @@ VALUES
   ('node-ordersdb',     'Orders DB',            'datastore', 'RDS Postgres',  'Orders',   '1', 'highly confidential', 'PCI',  'mTLS', 'existing', 50,   'DB-001',  'Transactional store for order entities'),
   ('node-s3archive',    'Order Archive (S3)',   'datastore', 'S3',            'Platform', '3', 'private',             'none', 'IAM',  'existing', NULL, 'INF-002', 'Long-term cold storage; Parquet files partitioned by date');
 
--- Interfaces — named contract points on components
+-- Interfaces: named contract points on components
 INSERT OR IGNORE INTO interfaces
   (interface_id, component_id, name, direction, role, protocol, auth_n, classification, pii_classification, data_contract, state_flag, description)
 VALUES

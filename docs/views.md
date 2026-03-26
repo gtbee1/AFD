@@ -1,9 +1,9 @@
-# Diagram Views — Architecture and How-To
+# Diagram Views - Architecture and How-To
 
 ## Contents
 
 1. [How the system works end-to-end](#1-how-the-system-works-end-to-end)
-2. [The VIEWS registry — the single source of truth](#2-the-views-registry)
+2. [The VIEWS registry (the single source of truth)](#2-the-views-registry)
 3. [The LabelPart system](#3-the-labelpart-system)
 4. [Changing an existing view](#4-changing-an-existing-view)
 5. [Adding a new view](#5-adding-a-new-view)
@@ -91,7 +91,7 @@ VIEWS = {
 
 The thin dispatcher functions (`nodeStyle`, `edgeStyle`, `nodeXmlLabel`, `resolveArrowDirectionForView`) are also in `views.js` and simply index `VIEWS[view]`. Everything view-specific is colocated in the registry.
 
-The `<select>` dropdown in `index.html` is populated at page load by iterating `Object.entries(VIEWS)` — no HTML update is needed when adding a view.
+The `<select>` dropdown in `index.html` is populated at page load by iterating `Object.entries(VIEWS)`. No HTML update is needed when adding a view.
 
 ---
 
@@ -119,14 +119,14 @@ The `<select>` dropdown in `index.html` is populated at page load by iterating `
 
 ```js
 nodeLabel: n => [
-  { text: n.name,     bold: true },                         // line 1 — bold name
-  { text: n.auth_n,   fontSize: 9, color: '#6b7280' },      // line 2 — auth method, grey
-  { text: n.cmdb_code ? `CMDB: ${n.cmdb_code}` : null,      // line 3 — CMDB ref, blue
+  { text: n.name,     bold: true },                         // line 1: bold name
+  { text: n.auth_n,   fontSize: 9, color: '#6b7280' },      // line 2: auth method, grey
+  { text: n.cmdb_code ? `CMDB: ${n.cmdb_code}` : null,      // line 3: CMDB ref, blue
                        fontSize: 9, color: '#2563eb' },
 ],
 ```
 
-If `n.auth_n` is null the second line is dropped automatically — no conditional logic needed in the caller.
+If `n.auth_n` is null the second line is dropped automatically. No conditional logic is needed in the caller.
 
 ---
 
@@ -190,7 +190,7 @@ Edit the `legend.sections` array in the view. Each section has an optional `head
 legend: {
   title: 'My View',
   sections: [
-    { header: 'Tier — components', items: [
+    { header: 'Tier (components)', items: [
       { swatch: '■', color: '#dc2626', label: 'Tier 1 (critical)' },
       { swatch: '■', color: '#d6b656', label: 'Tier 2' },
       { swatch: '■', color: '#82b366', label: 'Tier 3' },
@@ -207,7 +207,7 @@ The legend box dimensions are computed automatically from the number of rows.
 
 Only one file needs to change: **`static/views.js`**. Add an entry to the `VIEWS` object. The dropdown, legend, and all dispatch functions pick it up automatically.
 
-### Minimal example — "Tier" view
+### Minimal example: "Tier" view
 
 ```js
 const VIEWS = {
@@ -225,7 +225,7 @@ const VIEWS = {
       return m[n.tier] || 'fillColor=#f5f5f5;strokeColor=#666666;';
     },
 
-    edgeStyle: _e => '',   // no per-edge colouring — inherits BASE_EDGE only
+    edgeStyle: _e => '',   // no per-edge colouring, inherits BASE_EDGE only
 
     nodeLabel: n => [
       { text: n.name,  bold: true },
@@ -261,7 +261,7 @@ That is the complete change. No HTML, no other JS function, no backend change is
 - [ ] `label` is human-readable (shown in the dropdown)
 - [ ] `nodeStyle` returns a draw.io style suffix string (appended to `BASE_NODE`)
 - [ ] `edgeStyle` returns a draw.io style suffix string (appended to `BASE_EDGE`)
-- [ ] `nodeLabel` returns an array of LabelParts — first part is typically `{ text: n.name, bold: true }`
+- [ ] `nodeLabel` returns an array of LabelParts. First part is typically `{ text: n.name, bold: true }`
 - [ ] `edgeLabel` returns an array of LabelParts (may be `[]` for no edge labels)
 - [ ] `arrowDir` returns `'outbound' | 'inbound' | 'bidirectional' | null`
 - [ ] `legend` sections reflect every colour/style bucket used by `nodeStyle`/`edgeStyle`
@@ -274,38 +274,38 @@ That is the complete change. No HTML, no other JS function, no backend change is
 
 | Field | Values | Used by built-in views |
 |---|---|---|
-| `node_id` | UUID string | — (identity only) |
+| `node_id` | UUID string | - (identity only) |
 | `name` | free text | all (`nodeLabel` line 1) |
 | `node_type` | `component` \| `datastore` \| `broker` \| `gateway` \| `client` \| `external` | `protocol` |
-| `platform` | `ECS` \| `Lambda` \| `S3` \| `RDS` \| `Kafka` \| … | — |
-| `team` | free text | — |
-| `tier` | `1` \| `2` \| `3` | — |
+| `platform` | `ECS` \| `Lambda` \| `S3` \| `RDS` \| `Kafka` \| … | - |
+| `team` | free text | - |
+| `tier` | `1` \| `2` \| `3` | - |
 | `classification` | `public` \| `private` \| `confidential` \| `highly confidential` | `dataflow` |
-| `pii_classification` | `none` \| `PII` \| `PCI` | — |
+| `pii_classification` | `none` \| `PII` \| `PCI` | - |
 | `auth_n` | `mTLS` \| `JWT` \| `IAM` \| `API-key` \| `none` | `security` |
 | `state_flag` | `new` \| `amend` \| `existing` \| `decomission` \| `future` | `topology` |
-| `slo_ms` | integer ms | — |
-| `cmdb_code` | free text | all (`nodeLabel` — CMDB badge) |
-| `description` | free text | — |
+| `slo_ms` | integer ms | - |
+| `cmdb_code` | free text | all (`nodeLabel`, CMDB badge) |
+| `description` | free text | - |
 
 ### Flow fields (`e`)
 
 | Field | Values | Used by built-in views |
 |---|---|---|
-| `edge_id` | UUID string | — (identity only) |
-| `source_id` / `target_id` | component `node_id` | — |
+| `edge_id` | UUID string | - (identity only) |
+| `source_id` / `target_id` | component `node_id` | - |
 | `protocol` | `HTTPS` \| `gRPC` \| `SQS/SNS` \| `Kafka` \| `JDBC` \| `S3-API` \| … | `topology`, `protocol` |
 | `integration_pattern` | `request-reply` \| `pub-sub` \| `batch` \| `stream` \| `fire-and-forget` | `topology` |
-| `coupling` | `sync` \| `async` | — |
+| `coupling` | `sync` \| `async` | - |
 | `auth_n` | same values as component | `security` |
 | `state_flag` | same values as component | `topology` |
 | `encryption` | `TLS1.3` \| `TLS1.2` \| `at-rest` \| `none` | `security` |
 | `classification` | same values as component | `dataflow` |
-| `pii_classification` | `none` \| `PII` \| `PCI` | — |
+| `pii_classification` | `none` \| `PII` \| `PCI` | - |
 | `data_flow_direction` | `outbound` \| `inbound` \| `bidirectional` | all (default arrowhead) |
 | `process_flow_direction` | `outbound` \| `inbound` \| `bidirectional` | `security` (overrides data dir) |
 | `process_initiator_id` | component `node_id` | `security` (derived arrow direction) |
-| `network_control` | `SG` \| `NACL` \| `WAF` \| `VPC-endpoint` \| `none` | — |
-| `compliance_tag` | `PCI` \| `HIPAA` \| `SOC2` \| `none` | — |
-| `owner_team` | free text | — |
-| `description` | free text | — |
+| `network_control` | `SG` \| `NACL` \| `WAF` \| `VPC-endpoint` \| `none` | - |
+| `compliance_tag` | `PCI` \| `HIPAA` \| `SOC2` \| `none` | - |
+| `owner_team` | free text | - |
+| `description` | free text | - |
